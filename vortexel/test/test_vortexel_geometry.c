@@ -500,12 +500,23 @@ static int PlaneBuildTest( void )
 		}
 	}
 
-	// At 0.9 m one corner of the cell is beyond the band and reads +1 m on both sides of the plane, so the
-	// result is the blend of that value with the stored corner at -/+0.75 m.
-	float above = b3vGeometry_SampleSdf( geometry, Vec( 1.0f, PLANE_HEIGHT + 0.9f, 1.0f ) );
-	float below = b3vGeometry_SampleSdf( geometry, Vec( 1.0f, PLANE_HEIGHT - 0.9f, 1.0f ) );
-	VENSURE_SMALL( above - ( 0.7f * 0.75f + 0.3f * 1.0f ), 0.01f );
-	VENSURE_SMALL( below - ( 0.3f * 1.0f - 0.7f * 0.75f ), 0.01f );
+	// At 0.9 m one layer of the cell is beyond the band and reads +1 m on both sides of the plane, so the
+	// result is the trilinear blend of that value with the stored layer at -/+0.75 m (1.5 voxels).
+	float storedAbove = 0.5f * b3vDecodeSdf( b3vEncodeSdf( 1.5f ) );
+	float storedBelow = 0.5f * b3vDecodeSdf( b3vEncodeSdf( -1.5f ) );
+	for ( int32_t i = 0; i < VARRAY_COUNT( places ); ++i )
+	{
+		float x = places[i];
+		float z = places[VARRAY_COUNT( places ) - 1 - i];
+
+		// The cell spans y = 11.0 to 11.5 with fraction 0.3.
+		float above = b3vGeometry_SampleSdf( geometry, Vec( x, PLANE_HEIGHT + 0.9f, z ) );
+		VENSURE_SMALL( above - ( 0.7f * storedAbove + 0.3f * 1.0f ), 1e-5f );
+
+		// The cell spans y = 9.0 to 9.5 with fraction 0.7.
+		float below = b3vGeometry_SampleSdf( geometry, Vec( x, PLANE_HEIGHT - 0.9f, z ) );
+		VENSURE_SMALL( below - ( 0.3f * 1.0f + 0.7f * storedBelow ), 1e-5f );
+	}
 
 	VENSURE( b3vGeometry_SampleSdf( geometry, Vec( 1.0f, 13.0f, 1.0f ) ) == 1.0f );
 	VENSURE( b3vGeometry_SampleSdf( geometry, Vec( 1.0f, 100.0f, 1.0f ) ) == 1.0f );
@@ -959,11 +970,34 @@ static int SubdivisionEquivalenceTest( void )
 			(long long)flatLeaves, (long long)leaves, b3vGeometry_GetStats( flat ).allocatedBlocks );
 	VENSURE( b3vGeometry_GetStats( flat ).allocatedBlocks > 20 );
 	VENSURE( SameBlocks( flat, subdivided, 1 ) );
-	VENSURE( leaves > flatLeaves );
+	VENSURE( leaves > 1 && leaves > flatLeaves );
 	VENSURE( samples < flatSamples );
 
 	b3vGeometry_Destroy( subdivided );
 	b3vGeometry_Destroy( flat );
+	VENSURE( b3vGetByteCount() == 0 );
+	return 0;
+}
+
+// A triangle no wider than the band stays whole. G8 covers a wide triangle that still subdivides.
+static int SubdivisionExtentStopTest( void )
+{
+	// The window is one region and the box of this 0.25 m triangle grown by the band holds 4^3 samples,
+	// which is above the sample threshold.
+	static ListContext list;
+	list.count = 0;
+	AddTriangle( &list, Vec( 1.6f, 1.6f, 1.6f ), Vec( 1.85f, 1.6f, 1.6f ), Vec( 1.6f, 1.6f, 1.85f ) );
+
+	b3vGeometryDef def = SingleRegionDef( ListProvider, &list, 4000 );
+	VENSURE( def.voxelSize == 0.5f && def.subdivSampleThreshold < 64 && def.maxSubdivDepth > 0 );
+	int64_t samples, leaves;
+	b3vGeometry* geometry = BuildCounted( &def, &samples, &leaves );
+	VENSURE( geometry != NULL );
+	VENSURE( leaves == 1 );
+	VENSURE( samples == 64 );
+	VENSURE( b3vGeometry_GetStats( geometry ).allocatedBlocks == 1 );
+
+	b3vGeometry_Destroy( geometry );
 	VENSURE( b3vGetByteCount() == 0 );
 	return 0;
 }
@@ -1928,6 +1962,7 @@ int VortexelGeometryTest( void )
 	VRUN_SUBTEST( HaloConsistencyTest );	   // G6
 	VRUN_SUBTEST( FrameSpreadingTest );		   // G7
 	VRUN_SUBTEST( SubdivisionEquivalenceTest ); // G8
+	VRUN_SUBTEST( SubdivisionExtentStopTest );
 	VRUN_SUBTEST( ManualBuildTest );		   // G9
 	VRUN_SUBTEST( ScrollingTest );			   // G10
 	VRUN_SUBTEST( CollidersTest );			   // G11

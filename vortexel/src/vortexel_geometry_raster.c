@@ -293,6 +293,14 @@ static float* RegionScratch( const b3vRasterFrame* frame, int32_t regionIndex )
 	return frame->regionScratch + (size_t)regionIndex * B3V_SCRATCH_FLOATS;
 }
 
+// Largest axis extent of the triangle box without the band.
+static float MaxExtent( const b3vTriangle* tri )
+{
+	b3Vec3 lo = b3Min( tri->a, b3Min( tri->b, tri->c ) );
+	b3Vec3 hi = b3Max( tri->a, b3Max( tri->b, tri->c ) );
+	return b3vMaxFloat( hi.x - lo.x, b3vMaxFloat( hi.y - lo.y, hi.z - lo.z ) );
+}
+
 // Depth first quadtree traversal of one source triangle.
 static void RasterizeRef( const b3vRasterFrame* frame, b3vPackedTriRef root, const int32_t lo[3], float h, float* scratch,
 						  RasterCounter* counter )
@@ -312,7 +320,9 @@ static void RasterizeRef( const b3vRasterFrame* frame, b3vPackedTriRef root, con
 			continue;
 		}
 
-		if ( count > frame->sampleThreshold && (int32_t)b3vTriRefDepth( ref ) < frame->maxDepth )
+		// The band pads every box, so splitting a triangle no wider than the band only repeats samples.
+		if ( count > frame->sampleThreshold && (int32_t)b3vTriRefDepth( ref ) < frame->maxDepth &&
+			 MaxExtent( &tri ) > B3V_SDF_BAND_VOXELS * h )
 		{
 			// Pushed in reverse so that child 0 pops first.
 			for ( int32_t code = 3; code >= 0; --code )
