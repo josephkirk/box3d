@@ -849,9 +849,9 @@ typedef struct b3vTriangleCursor
 	uint64_t state[4];
 	/// Provider-defined revision of the source set. 0 before the first call, never 0 afterwards.
 	uint64_t sourceRevision;
-	/// In: work units the provider may spend in this call.
+	/// In: work units the provider may spend on resumable extraction and validation in this call.
 	int32_t workBudget;
-	/// Out: work units spent in this call, never more than workBudget.
+	/// Out: work units spent in this call, never more than workBudget (excludes atomic one-time region-start broadphase/sort).
 	int32_t workSpent;
 	/// Out: true once every triangle of the set has been written.
 	bool done;
@@ -864,8 +864,10 @@ B3V_STATIC_ASSERT( sizeof( b3vTriangleCursor ) == 56, "b3vTriangleCursor must be
 /// capacity triangles are written, when cursor->workBudget is spent, or at the end of the set (then it
 /// sets cursor->done). Each call recomputes the source revision; when it differs from a nonzero
 /// cursor->sourceRevision, the provider restarts the set from its beginning and stores the new revision.
-/// When the budget cannot cover the fixed setup cost of a call, it writes nothing, sets workSpent to 0
-/// and leaves the cursor unchanged (a stalled call).
+/// Resumable extraction and resume validation are bounded by cursor->workBudget; one-time atomic
+/// broadphase/sort/start-fingerprint setup (when starting a fresh region with workBudget >= 1) is exempt
+/// and charged as 1 flat unit. When the budget cannot cover setup plus forward progress, it writes nothing,
+/// sets workSpent to 0 and leaves the cursor unchanged (a stalled call; standalone callers must raise budget).
 typedef int32_t b3vTriangleProviderFcn( b3AABB localBounds, b3vTriangleCursor* cursor, b3vTriangle* triangles,
 										int32_t capacity, void* context );
 
@@ -1143,7 +1145,7 @@ typedef struct b3vGeometryStats
 	int32_t continuedSlices;
 	/// Active regions restarted because the source revision changed (cumulative).
 	int32_t regionRestarts;
-	/// Provider work units spent in the last step, at most maxGatherWorkPerFrame.
+	/// Provider work units reported via cursor->workSpent in the last step, at most maxGatherWorkPerFrame.
 	int32_t gatherWork;
 	/// Touched regions not stored because the block pool was empty (cumulative).
 	int32_t blockOverflows;
@@ -1272,7 +1274,7 @@ typedef struct b3vGeometryDef
 	/// Safety limit on the triangles of one region; triangles past it are dropped and counted in
 	/// truncatedRegions. Regions below it are never truncated. Default 65536.
 	int32_t maxTrianglesPerRegion;
-	/// Provider work units (Section 9.6) spent per frame on gathering. Default 65536.
+	/// Resumable provider work units (Section 9.6) per frame on gathering (excludes one-time atomic broadphase start). Default 65536.
 	int32_t maxGatherWorkPerFrame;
 	/// A ref is subdivided while its clipped sample box holds more samples than this. Default 48.
 	int32_t subdivSampleThreshold;
@@ -2645,16 +2647,16 @@ A region is one block cell (`7^3` interior grid points). `enqueue(s)` appends `s
 
 ### 9.6 Frame-spread gather (phase 2, serial, calling thread only)
 
-The triangle provider calls into Box3D, so the gather is serial on the thread calling `b3vGeometry_Step`. Two budgets bound every frame, with no exception for the first region: at most `maxTrianglesPerFrame` staged triangles and at most `maxGatherWorkPerFrame` provider work units. A region is gathered through a resumable `b3vTriangleCursor` (Section 7.2). When a budget runs out before the provider reports `done`, the region becomes the **active region**. Its cursor and `activeRegionScratch` are kept across frames, and it is committed only once `cursor.done == true`.
+The triangle provider calls into Box3D, so the gather is serial on the thread calling `b3vGeometry_Step`. Two budgets bound every frame, with no exception for the first region: at most `maxTrianglesPerFrame` staged triangles and at most `maxGatherWorkPerFrame` resumable provider work units (excluding the one-time atomic broadphase/sort/start-fingerprint exemption documented below). A region is gathered through a resumable `b3vTriangleCursor` (Section 7.2). When a budget runs out before the provider reports `done`, the region becomes the **active region**. Its cursor and `activeRegionScratch` are kept across frames, and it is committed only once `cursor.done == true`.
 
 **Work units.** A provider charges one unit for each of the following:
-- the setup of a call;
-- each source shape collected for the revision fingerprint;
+- the setup of a call (1 flat unit on region start; 1 unit plus `shapeCount` on resume);
+- each cached source shape validated on resume (the one-time atomic broadphase, sort, and initial fingerprint on region start are charged as 1 flat unit and explicitly exempt from the work-unit bound because upstream `box3d/src/` is untouched);
 - each BVH node popped;
 - each height-field cell, hull face or compound child examined;
 - each candidate triangle examined, written or not.
 
-The setup cost of a call is `1` unit for a region start and `1 + shapeCount` for a resume (the validation of Section 13.2). **Atomic broadphase limitation:** because upstream `box3d/src/` is untouched, Box3D's public `b3World_OverlapAABB` and the initial sort execute atomically once when a region starts (gated on `workBudget >= 1`; if `workBudget <= 0`, zero broadphase work executes and the call stalls with `workSpent = 0`). Once started, the region's `regionShapes` list is cached in the bridge and every subsequent shape/BVH/heightfield/hull/compound extraction slice is strictly bounded by `workBudget` and `capacity`. A resume call requires `workBudget >= (1 + shapeCount) + 1` so at least 1 unit of forward progress is guaranteed; if `workBudget <= 1 + shapeCount`, it stalls cleanly (`workSpent = 0`) without repeating broadphase. `b3vSystem_Create` requires `geometry.maxGatherWorkPerFrame >= bridge.shapeScratchCapacity + 64`, so a frame's full budget always covers resume validation and leaves at least 63 units of forward progress.
+The setup cost of a call is `1` unit for a region start and `1 + shapeCount` for a resume (the validation of Section 13.2). **Atomic broadphase limitation:** because upstream `box3d/src/` is untouched, Box3D's public `b3World_OverlapAABB`, initial sort, and initial region fingerprint execute atomically once when a region starts (gated on `workBudget >= 1`; if `workBudget <= 0`, zero broadphase work executes and the call stalls with `workSpent = 0`) and are explicitly exempt from `workBudget` / `maxGatherWorkPerFrame` bounds. Once started, the region's `regionShapes` list is cached in the bridge and every subsequent shape/BVH/heightfield/hull/compound extraction slice is strictly bounded by `workBudget` and `capacity`. A resume call requires `workBudget >= (1 + shapeCount) + 1` so at least 1 unit of forward progress is guaranteed; if `workBudget <= 1 + shapeCount`, it stalls cleanly (`workSpent = 0`) without repeating broadphase. `b3vSystem_Create` requires `geometry.maxGatherWorkPerFrame >= bridge.shapeScratchCapacity + 64`, so a frame's full budget always covers resume validation and leaves at least 63 units of forward progress; standalone callers using `b3vGeometry` directly with an insufficient `maxGatherWorkPerFrame <= 1 + shapeCount` must increase the budget to resume and make forward progress.
 
 **Mutation contract.** Static geometry is expected to stay fixed while a region is being gathered. Code that mutates static geometry must call `b3vBridge_NotifyStaticChanged`: creating or destroying static shapes, moving static bodies, and editing mesh, height-field, hull or compound data in place. Without the call, the bridge still detects destroyed shapes (`b3Shape_IsValid`), moved bodies and replaced data blocks through its fingerprint (Section 13.2). It cannot see a new shape created inside a region that is already being gathered, or an in-place data edit that keeps the identity fields. Custom providers follow the same rule through `sourceRevision`.
 
@@ -4081,6 +4083,6 @@ WP4 and WP5 can run in parallel after WP3. Acceptance for every package: all its
 | D10 | Jacobi particle contacts and Jacobi thermal updates | partition-independent determinism at the cost of slightly slower convergence |
 | D11 | Bridge never depends on Vortexel modules | Box3D coupling stays in one file; wind and collider exchange use callbacks and plain records |
 | D12 | Spec file lives in `vortexel/DESIGN_SPEC.md` inside the repository | every Vortexel artifact stays under `vortexel/`, so upstream merges never conflict |
-| D13 | Resumable `b3vTriangleCursor` with work units and a source revision; one active region at a time | `maxTrianglesPerFrame` and `maxGatherWorkPerFrame` hold for every frame, including the first region; large regions continue across frames without truncation or re-scanning, and same-count edits restart cleanly; only `maxTrianglesPerRegion` truncates; one 2,744-byte scratch suffices |
+| D13 | Resumable `b3vTriangleCursor` with work units and a source revision; one active region at a time | `maxTrianglesPerFrame` and `maxGatherWorkPerFrame` bound resumable per-slice extraction and resume validation for every frame, including the first region (the one-time atomic `b3World_OverlapAABB`, initial sort, and initial fingerprint on region start are exempt and charged as 1 flat unit because upstream `box3d/src/` is untouched); large regions continue across frames without truncation or re-scanning, and same-count edits restart cleanly; only `maxTrianglesPerRegion` truncates; one 2,744-byte scratch suffices |
 | D14 | Thermal `prevState` snapshot (1 byte per node) | removes the read-while-write race of the parallel update and fixes propagation at one link per step |
 | D15 | Per-cell `solidVelocity` array (12 bytes per cell) | moving-collider velocity is written once per step by the solids pass and only read afterwards, race-free; recomputing it in each pass would repeat the collider queries 5 times |
