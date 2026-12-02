@@ -479,9 +479,8 @@ static int UniformWindTest( void )
 {
 	b3vTurbulenceDef def = b3vDefaultTurbulenceDef();
 	def.globalWind = Vec( 5.0f, 0.0f, 0.0f );
-	// The domain faces carry the fallback wind and set the flux through the whole box. Inflow below the
-	// global wind holds the interior near the inflow speed, so a uniform field needs unit attenuation.
-	def.fallbackAttenuation = 1.0f;
+	// The default attenuation applies outside the grid only. The domain faces carry the full global wind.
+	VENSURE( def.fallbackAttenuation == 0.85f );
 	b3vTurbulence* turbulence = b3vTurbulence_Create( &def );
 	VENSURE( turbulence != NULL );
 
@@ -508,6 +507,10 @@ static int UniformWindTest( void )
 	VENSURE( stats.divergenceResidual < 0.05f );
 	VENSURE( stats.cellCount == 64 * 32 * 64 );
 	VENSURE( stats.solidCells == 0 );
+
+	b3Vec3 outside = b3vTurbulence_SampleWind( turbulence, Vec( 100.0f, 0.5f, 0.5f ) );
+	VENSURE_SMALL( outside.x - 0.85f * def.globalWind.x, 1.0e-6f );
+	VENSURE( outside.y == 0.0f && outside.z == 0.0f );
 
 	b3vTurbulence_Destroy( turbulence );
 	return 0;
@@ -700,6 +703,58 @@ static int SolidVelocityTest( void )
 	VENSURE( MovingColliderScene( TestSerialTasks(), &serial ) == 0 );
 	VENSURE( MovingColliderScene( TestShuffledTasks( 7 ), &shuffled ) == 0 );
 	VENSURE( serial == shuffled );
+	return 0;
+}
+
+// More candidates at one point than the fixed query buffer holds, with the only wind collider last.
+static int ColliderOverflowTest( void )
+{
+	b3vGeometry* geometry = BuildScene( 56, 56, 56, NULL, NULL );
+	VENSURE( geometry != NULL );
+
+	b3vDynamicCollider colliders[71];
+	for ( int32_t i = 0; i < 70; ++i )
+	{
+		colliders[i] = b3vMakeBoxCollider( Vec( 0.5f, 0.5f, 0.5f ), b3Quat_identity, Vec( 1.2f, 1.2f, 1.2f ) );
+		colliders[i].flags = B3V_COLLIDER_PUSHES_PARTICLES;
+		colliders[i].linearVelocity = Vec( -9.0f, 0.0f, 0.0f );
+	}
+	colliders[70] = b3vMakeBoxCollider( Vec( 0.5f, 0.5f, 0.5f ), b3Quat_identity, Vec( 1.2f, 1.2f, 1.2f ) );
+	colliders[70].flags = B3V_COLLIDER_OCCLUDES_WIND;
+	colliders[70].linearVelocity = Vec( 3.0f, 0.0f, 0.0f );
+	colliders[70].angularVelocity = Vec( 0.0f, 2.0f, 0.0f );
+	b3vGeometry_SetColliders( geometry, colliders, 71 );
+
+	b3Vec3 probe = { 1.5f, 0.5f, 0.5f };
+	int32_t candidates[64];
+	VENSURE( b3vGeometry_QueryCollidersAtPoint( geometry, probe, candidates, 64 ) == 71 );
+	VENSURE( candidates[63] == 63 );
+
+	b3vTurbulenceDef def = SmallDef( 16, 12, 16 );
+	def.geometry = geometry;
+	def.globalWind = Vec( 2.0f, 0.0f, 1.0f );
+	b3vTurbulence* turbulence = b3vTurbulence_Create( &def );
+	VENSURE( turbulence != NULL );
+
+	Run( turbulence, b3Pos_zero, 3 );
+
+	b3vTurbulenceBufferView view = b3vTurbulence_GetBufferView( turbulence );
+	int32_t x = 1 - view.originCellX;
+	int32_t y = -view.originCellY;
+	int32_t z = -view.originCellZ;
+	int32_t cell = CellOf( &view, x, y, z );
+	b3Vec3 expected = b3vColliderPointVelocity( colliders + 70, probe );
+	VENSURE( IsSolid( &view, x, y, z ) );
+	VENSURE( ( view.cellFlags[cell] & B3V_CELL_COLLIDER ) != 0u );
+	VENSURE_SMALL( view.solidVelocity[cell].x - expected.x, 1.0e-6f );
+	VENSURE_SMALL( view.solidVelocity[cell].y - expected.y, 1.0e-6f );
+	VENSURE_SMALL( view.solidVelocity[cell].z - expected.z, 1.0e-6f );
+	VENSURE( memcmp( view.velocity + cell, view.solidVelocity + cell, sizeof( b3Vec3 ) ) == 0 );
+	VENSURE( b3vTurbulence_GetStats( turbulence ).solidCells == 27 );
+	VENSURE( CheckSolidFaces( &view ) == 0 );
+
+	b3vTurbulence_Destroy( turbulence );
+	b3vGeometry_Destroy( geometry );
 	return 0;
 }
 
@@ -914,7 +969,7 @@ static int RecenteringTest( void )
 				inside = inside && old[k] >= 0 && old[k] < set.dims[k];
 			}
 
-			// Domain boundary faces take the fallback wind in every step.
+			// Domain boundary faces take the unattenuated atmospheric wind in every step.
 			bool boundary = index[axis] == 0 || index[axis] == set.dims[axis] - 1;
 
 			if ( inside && boundary == false )
@@ -929,8 +984,9 @@ static int RecenteringTest( void )
 				b3Vec3 p = Vec( (float)( view.originCellX + index[0] ) + ( axis == 0 ? 0.0f : 0.5f ),
 								(float)( view.originCellY + index[1] ) + ( axis == 1 ? 0.0f : 0.5f ),
 								(float)( view.originCellZ + index[2] ) + ( axis == 2 ? 0.0f : 0.5f ) );
-				b3Vec3 fallback = b3vTurbulence_SampleFallbackWind( turbulence, p );
-				float expected = axis == 0 ? fallback.x : ( axis == 1 ? fallback.y : fallback.z );
+				// Newly exposed interior faces take the fallback wind.
+				b3Vec3 fill = boundary ? view.globalWind : b3vTurbulence_SampleFallbackWind( turbulence, p );
+				float expected = axis == 0 ? fill.x : ( axis == 1 ? fill.y : fill.z );
 				VENSURE( set.values[i] == expected );
 				VENSURE( expected != 0.0f );
 				exposed += 1;
@@ -1015,6 +1071,52 @@ static int FallbackModeTest( void )
 	b3Vec3 analytic = b3vTurbulence_SampleFallbackWind( turbulence, p );
 	VENSURE( memcmp( &fallback, &analytic, sizeof( fallback ) ) == 0 );
 	VENSURE( b3Length( b3Sub( simulated, fallback ) ) > 0.01f );
+
+	b3vTurbulence_Destroy( turbulence );
+	return 0;
+}
+
+// Outside the grid the sample is the fallback wind, never the value of the nearest boundary cell.
+static int OutsideGridSampleTest( void )
+{
+	b3vTurbulenceDef def = SmallDef( 16, 16, 16 );
+	def.globalWind = Vec( 5.0f, 0.0f, 0.0f );
+	// Without a blend band every position inside the grid takes the full grid velocity.
+	def.blendCells = 0;
+	b3vTurbulence* turbulence = b3vTurbulence_Create( &def );
+	VENSURE( turbulence != NULL );
+
+	b3vWindEmitterDef emitter = b3vDefaultWindEmitterDef();
+	emitter.position = Position( 6.0f, 0.0f, 0.0f );
+	emitter.radius = 5.0f;
+	emitter.radialSpeed = 0.0f;
+	emitter.axialSpeed = 8.0f;
+	emitter.turbulence = 0.0f;
+	b3vTurbulence_CreateEmitter( turbulence, &emitter );
+	Run( turbulence, b3Pos_zero, 60 );
+
+	// The grid spans [-8, 8] on every axis.
+	b3Vec3 interior = b3vTurbulence_SampleWind( turbulence, Vec( 7.99f, 0.5f, 0.5f ) );
+	b3Vec3 beyond = b3vTurbulence_SampleWind( turbulence, Vec( 8.01f, 0.5f, 0.5f ) );
+	VENSURE( b3Length( b3Sub( interior, beyond ) ) > 0.5f );
+
+	b3Vec3 points[7] = { { 8.01f, 0.5f, 0.5f },	 { -8.01f, 0.5f, 0.5f }, { 6.0f, 8.01f, 0.5f }, { 6.0f, -8.01f, 0.5f },
+						 { 6.0f, 0.5f, 8.01f },	 { 6.0f, 0.5f, -8.01f }, { 500.0f, 0.0f, 0.0f } };
+	for ( int32_t i = 0; i < 7; ++i )
+	{
+		b3Vec3 sample = b3vTurbulence_SampleWind( turbulence, points[i] );
+		b3Vec3 fallback = b3vTurbulence_SampleFallbackWind( turbulence, points[i] );
+		VENSURE( memcmp( &sample, &fallback, sizeof( sample ) ) == 0 );
+	}
+
+	// A NaN coordinate lies outside the grid and must not reach the grid arrays.
+	for ( int32_t axis = 0; axis < 3; ++axis )
+	{
+		b3Vec3 p = { axis == 0 ? NAN : 0.5f, axis == 1 ? NAN : 0.5f, axis == 2 ? NAN : 0.5f };
+		b3Vec3 sample = b3vTurbulence_SampleWind( turbulence, p );
+		b3Vec3 fallback = b3vTurbulence_SampleFallbackWind( turbulence, p );
+		VENSURE( memcmp( &sample, &fallback, sizeof( sample ) ) == 0 );
+	}
 
 	b3vTurbulence_Destroy( turbulence );
 	return 0;
@@ -1346,11 +1448,13 @@ int VortexelTurbulenceTest( void )
 	VRUN_SUBTEST( ProjectionTest );
 	VRUN_SUBTEST( EnclosedCellTest );
 	VRUN_SUBTEST( SolidVelocityTest );
+	VRUN_SUBTEST( ColliderOverflowTest );
 	VRUN_SUBTEST( WallShelterTest );
 	VRUN_SUBTEST( DualMaskTest );
 	VRUN_SUBTEST( IndoorMaskTest );
 	VRUN_SUBTEST( RecenteringTest );
 	VRUN_SUBTEST( FallbackModeTest );
+	VRUN_SUBTEST( OutsideGridSampleTest );
 	VRUN_SUBTEST( BufferViewTest );
 	VRUN_SUBTEST( MemoryTest );
 	VRUN_SUBTEST( DeterminismTest );
