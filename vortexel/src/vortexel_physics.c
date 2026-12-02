@@ -16,8 +16,20 @@
 #define B3V_PHYSICS_MAX_SUBSTEPS 64
 #define B3V_PHYSICS_MAX_ITERATIONS 64
 
-/// Colliders tested per particle. Further candidates at the same point are ignored.
+/// Local candidate buffer. A longer candidate list falls back to a scan over all colliders.
 #define B3V_PHYSICS_COLLIDER_CANDIDATES 64
+
+/// A particle contact correction above this length wakes a resting particle.
+#define B3V_PHYSICS_WAKE_CORRECTION 1.0e-4f
+
+/// Settling of face contacts. A face supports the particle when this many vertices lie close to the plane,
+/// measured as a fraction of the circumradius. The speed bands are multiples of the sleep thresholds and the
+/// damping rate is in 1/s.
+#define B3V_PHYSICS_SETTLE_VERTICES 3
+#define B3V_PHYSICS_SETTLE_SUPPORT_BAND 0.1f
+#define B3V_PHYSICS_SETTLE_LINEAR_BAND 2.0f
+#define B3V_PHYSICS_SETTLE_ANGULAR_BAND 4.0f
+#define B3V_PHYSICS_SETTLE_DAMPING 120.0f
 
 /// A neighbor box spans at most 4 hash cells per axis after rounding.
 #define B3V_PHYSICS_NEIGHBOR_BUCKETS 64
@@ -451,6 +463,23 @@ static b3Vec3 PointVelocity( const b3vParticle* particle, b3Vec3 r, b3Vec3 surfa
 	return b3Sub( u, surfaceVelocity );
 }
 
+// The vertex passes leave a rocking residual on small debris that rests on a face, which would keep it awake.
+// Inside the settle band that residual spin and normal velocity are damped. Sliding stays up to friction, and
+// an edge or corner contact that is far from a face stays free to tip over.
+static void SettleFaceContact( const b3vPhysicsDef* def, b3vParticle* particle, b3Vec3 n, float subStep )
+{
+	float vn = b3Dot( particle->linearVelocity, n );
+	if ( !( fabsf( vn ) < B3V_PHYSICS_SETTLE_LINEAR_BAND * def->sleepLinearSpeed ) ||
+		 !( b3Length( particle->angularVelocity ) < B3V_PHYSICS_SETTLE_ANGULAR_BAND * def->sleepAngularSpeed ) )
+	{
+		return;
+	}
+
+	float damping = 1.0f / ( 1.0f + subStep * B3V_PHYSICS_SETTLE_DAMPING );
+	particle->linearVelocity = b3MulAdd( particle->linearVelocity, ( damping - 1.0f ) * vn, n );
+	particle->angularVelocity = b3MulSV( damping, particle->angularVelocity );
+}
+
 // Resolves the vertices against the plane with normal n at signed distance centerDistance below the
 // particle center. collider is NULL for static terrain. The caller has passed the circumsphere test, which
 // is what counts as touching.
@@ -460,12 +489,15 @@ static void SolvePlaneContact( const b3vPhysicsDef* def, b3vParticle* particle, 
 	b3Vec3 arms[B3V_MAX_PARTICLE_VERTICES];
 	b3Vec3 surfaceVelocities[B3V_MAX_PARTICLE_VERTICES];
 	int32_t contactCount = 0;
+	int32_t supportCount = 0;
 	float minSeparation = 0.0f;
+	float supportSeparation = def->linearSlop + B3V_PHYSICS_SETTLE_SUPPORT_BAND * shape->circumRadius * particle->scale;
 
 	for ( int32_t k = 0; k < shape->vertexCount; ++k )
 	{
 		b3Vec3 r = b3RotateVector( particle->rotation, b3MulSV( particle->scale, shape->vertices[k] ) );
 		float separation = b3Dot( n, r ) + centerDistance;
+		supportCount += separation < supportSeparation ? 1 : 0;
 		if ( separation >= def->linearSlop )
 		{
 			continue;
@@ -514,6 +546,14 @@ static void SolvePlaneContact( const b3vPhysicsDef* def, b3vParticle* particle, 
 
 	float damping = 1.0f / ( 1.0f + subStep * def->contactAngularDamping );
 	particle->angularVelocity = b3MulSV( damping, particle->angularVelocity );
+
+	// A moving collider keeps driving its particles, so only static surfaces settle them.
+	bool still = collider == NULL || ( b3LengthSquared( collider->linearVelocity ) == 0.0f &&
+									   b3LengthSquared( collider->angularVelocity ) == 0.0f );
+	if ( still && contactCount > 0 && supportCount >= B3V_PHYSICS_SETTLE_VERTICES )
+	{
+		SettleFaceContact( def, particle, n, subStep );
+	}
 }
 
 static void SolveTerrainContact( const b3vPhysics* physics, b3vParticle* particle, float subStep )
@@ -539,47 +579,63 @@ static void SolveTerrainContact( const b3vPhysics* physics, b3vParticle* particl
 	SetFlags( particle, B3V_PARTICLE_TERRAIN_CONTACT );
 }
 
-static void SolveColliderContacts( const StepContext* context, b3vParticle* particle )
+static void SolveColliderContact( const StepContext* context, b3vParticle* particle,
+								  const b3vDynamicCollider* collider )
 {
+	if ( ( collider->flags & B3V_COLLIDER_PUSHES_PARTICLES ) == 0 )
+	{
+		return;
+	}
+
+	// A resting particle only reacts to colliders that move.
+	bool resting = ( particle->flags & B3V_PARTICLE_RESTING ) != 0;
+	if ( resting && b3LengthSquared( collider->linearVelocity ) == 0.0f &&
+		 b3LengthSquared( collider->angularVelocity ) == 0.0f )
+	{
+		return;
+	}
+
 	const b3vPhysics* physics = context->physics;
 	const b3vParticleShape* shape = physics->shapes + particle->shapeIndex;
-
-	int32_t indices[B3V_PHYSICS_COLLIDER_CANDIDATES];
-	int32_t count = b3vGeometry_QueryCollidersAtPoint( physics->def.geometry, particle->position, indices,
-													   B3V_PHYSICS_COLLIDER_CANDIDATES );
-	count = b3vMinInt( count, B3V_PHYSICS_COLLIDER_CANDIDATES );
-
-	for ( int32_t c = 0; c < count; ++c )
+	b3Vec3 n;
+	float distance = b3vColliderSignedDistance( collider, particle->position, &n );
+	if ( distance - shape->circumRadius * particle->scale > 0.0f )
 	{
-		B3V_ASSERT( 0 <= indices[c] && indices[c] < context->colliderCount );
-		const b3vDynamicCollider* collider = context->colliders + indices[c];
-		if ( ( collider->flags & B3V_COLLIDER_PUSHES_PARTICLES ) == 0 )
-		{
-			continue;
-		}
+		return;
+	}
 
-		// A resting particle only reacts to colliders that move.
-		bool resting = ( particle->flags & B3V_PARTICLE_RESTING ) != 0;
-		if ( resting && b3LengthSquared( collider->linearVelocity ) == 0.0f &&
-			 b3LengthSquared( collider->angularVelocity ) == 0.0f )
-		{
-			continue;
-		}
+	b3Vec3 before = particle->linearVelocity;
+	SolvePlaneContact( &physics->def, particle, shape, n, distance, collider, context->subStep );
+	SetFlags( particle, B3V_PARTICLE_COLLIDER_CONTACT );
+	if ( b3Distance( particle->linearVelocity, before ) > physics->def.wakeImpulseThreshold )
+	{
+		WakeParticle( particle );
+	}
+}
 
-		b3Vec3 n;
-		float distance = b3vColliderSignedDistance( collider, particle->position, &n );
-		if ( distance - shape->circumRadius * particle->scale > 0.0f )
-		{
-			continue;
-		}
+static void SolveColliderContacts( const StepContext* context, b3vParticle* particle )
+{
+	const b3vGeometry* geometry = context->physics->def.geometry;
+	int32_t candidates[B3V_PHYSICS_COLLIDER_CANDIDATES];
+	int32_t total =
+		b3vGeometry_QueryCollidersAtPoint( geometry, particle->position, candidates, B3V_PHYSICS_COLLIDER_CANDIDATES );
 
-		b3Vec3 before = particle->linearVelocity;
-		SolvePlaneContact( &physics->def, particle, shape, n, distance, collider, context->subStep );
-		SetFlags( particle, B3V_PARTICLE_COLLIDER_CONTACT );
-		if ( b3Distance( particle->linearVelocity, before ) > physics->def.wakeImpulseThreshold )
+	if ( total <= B3V_PHYSICS_COLLIDER_CANDIDATES )
+	{
+		for ( int32_t c = 0; c < total; ++c )
 		{
-			WakeParticle( particle );
+			B3V_ASSERT( 0 <= candidates[c] && candidates[c] < context->colliderCount );
+			SolveColliderContact( context, particle, context->colliders + candidates[c] );
 		}
+		return;
+	}
+
+	// The buffer cannot hold every candidate, so every collider is tested in the same ascending order.
+	int32_t allCount = 0;
+	const b3vDynamicCollider* all = b3vGeometry_GetColliders( geometry, &allCount );
+	for ( int32_t i = 0; i < allCount; ++i )
+	{
+		SolveColliderContact( context, particle, all + i );
 	}
 }
 
@@ -727,6 +783,12 @@ static int32_t CollectOverlaps( const b3vPhysics* physics, int32_t index, const 
 				continue;
 			}
 
+			// Two resting particles ignore each other, so a resting pile does not creep into the terrain.
+			if ( ( particle->flags & other->flags & B3V_PARTICLE_RESTING ) != 0 )
+			{
+				continue;
+			}
+
 			float sum = radius + physics->shapes[other->shapeIndex].inRadius * other->scale;
 			if ( !( b3DistanceSquared( particle->position, other->position ) < sum * sum ) )
 			{
@@ -828,12 +890,23 @@ static void ApplyTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex
 	for ( int32_t i = startIndex; i < endIndex; ++i )
 	{
 		b3vParticle* particle = physics->particles + i;
-		particle->linearVelocity = b3Add( particle->linearVelocity, physics->deltaV[i] );
-		particle->position = b3Add( particle->position, physics->deltaX[i] );
-		if ( b3Length( physics->deltaV[i] ) > physics->def.wakeImpulseThreshold )
+
+		// A woken particle integrates again, so the next substep resolves its terrain contact.
+		if ( b3Length( physics->deltaV[i] ) > physics->def.wakeImpulseThreshold ||
+			 b3Length( physics->deltaX[i] ) > B3V_PHYSICS_WAKE_CORRECTION )
 		{
 			WakeParticle( particle );
+			particle->restTime = b3vMinFloat( particle->restTime, 0.0f );
 		}
+
+		// Smaller pushes are absorbed whole, because a resting particle has no terrain contact to undo them.
+		if ( ( particle->flags & B3V_PARTICLE_RESTING ) != 0 )
+		{
+			continue;
+		}
+
+		particle->linearVelocity = b3Add( particle->linearVelocity, physics->deltaV[i] );
+		particle->position = b3Add( particle->position, physics->deltaX[i] );
 	}
 }
 

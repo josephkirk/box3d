@@ -16,10 +16,6 @@ int VortexelPhysicsTest( void );
 
 #define TIME_STEP ( 1.0f / 60.0f )
 
-// Debris of a few centimeters keeps rocking above the sleep thresholds with the default two contact
-// passes. Tests that need such debris to rest use this count.
-#define SETTLE_ITERATIONS 4
-
 // Fixtures
 
 static b3Vec3 Vec( float x, float y, float z )
@@ -327,6 +323,36 @@ static int WeldingTest( void )
 	return 0;
 }
 
+// A mesh export may repeat a few corners many times, so the input size has no limit of its own.
+#define DUPLICATE_POINT_COUNT 70000
+
+static int LargeInputWeldingTest( void )
+{
+	b3Vec3* points = (b3Vec3*)malloc( DUPLICATE_POINT_COUNT * sizeof( b3Vec3 ) );
+	VENSURE( points != NULL );
+	for ( int32_t i = 0; i < DUPLICATE_POINT_COUNT; ++i )
+	{
+		int32_t corner = i % 8;
+		points[i] = Vec( ( corner & 1 ) != 0 ? 0.5f : -0.5f, ( corner & 2 ) != 0 ? 0.5f : -0.5f,
+						 ( corner & 4 ) != 0 ? 0.5f : -0.5f );
+	}
+
+	b3vParticleShape shape;
+	bool made = b3vMakeCustomShape( points, DUPLICATE_POINT_COUNT, 1.0e-4f, 0.0f, &shape );
+	free( points );
+
+	VENSURE( made );
+	VENSURE( shape.vertexCount == 8 );
+	for ( int32_t i = 0; i < 8; ++i )
+	{
+		VENSURE( fabsf( shape.vertices[i].x ) == 0.5f );
+		VENSURE( fabsf( shape.vertices[i].y ) == 0.5f );
+		VENSURE( fabsf( shape.vertices[i].z ) == 0.5f );
+	}
+	VENSURE_SMALL( shape.circumRadius - sqrtf( 0.75f ), 1.0e-6f );
+	return 0;
+}
+
 // P4
 
 static void PlanarCorners( b3Vec3 normal, b3Vec3 cellMin, float size, float offset, float distances[8] )
@@ -441,6 +467,38 @@ static int SlopeSettlingTest( void )
 	// Still on the surface and close to where it started
 	VENSURE_SMALL( b3Dot( normal, end ) - 0.15f, 0.05f );
 	VENSURE( b3Length( end ) < 1.0f );
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
+// Resting contact settling must not hold debris on a slope steeper than its friction angle.
+static int SteepSlopeSlidingTest( void )
+{
+	float angle = 40.0f * B3_PI / 180.0f;
+	b3Vec3 normal = { sinf( angle ), cosf( angle ), 0.0f };
+	TestPlaneContext plane = TestMakePlaneContext( normal, 0.0f );
+	b3vGeometryDef geometryDef = MakeGeometryDef( TestPlaneProvider, &plane );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	b3vPhysicsDef def = MakePhysicsDef( 1 );
+	def.geometry = geometry;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+
+	b3vParticleShape box = b3vMakeBoxShape( Vec( 0.1f, 0.06f, 0.1f ) );
+	VENSURE( b3vPhysics_AddShape( physics, &box ) == 0 );
+
+	b3vParticleDef particleDef = MakeParticleDef( 0, b3MulSV( 0.061f, normal ) );
+	particleDef.rotation = b3MakeQuatFromAxisAngle( Vec( 0.0f, 0.0f, 1.0f ), -angle );
+	VENSURE( b3vPhysics_Spawn( physics, &particleDef, 1 ) == 1 );
+
+	StepFrames( physics, 90 );
+
+	VENSURE( ( Particle( physics, 0 )->flags & B3V_PARTICLE_RESTING ) == 0 );
+	VENSURE( b3Length( Particle( physics, 0 )->position ) > 1.0f );
 
 	b3vPhysics_Destroy( physics );
 	b3vGeometry_Destroy( geometry );
@@ -579,18 +637,36 @@ static void AddPileShapes( b3vPhysics* physics )
 	}
 }
 
-static int PileStabilityTest( void )
-{
-	PitContext pit;
-	MakePit( &pit );
-	b3vGeometryDef geometryDef = MakeGeometryDef( PitProvider, &pit );
-	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
-	VENSURE( geometry != NULL );
+typedef float SurfaceDistanceFcn( b3Vec3 p );
 
+// Smallest surface distance over every world space vertex of every particle. Negative is penetration.
+static float LowestVertexDistance( const b3vPhysics* physics, SurfaceDistanceFcn* distance )
+{
+	b3vPhysicsBufferView view = b3vPhysics_GetBufferView( physics );
+	float lowest = 1.0e30f;
+	for ( int32_t i = 0; i < view.particleCount; ++i )
+	{
+		const b3vParticle* particle = view.particles + i;
+		const b3vParticleShape* shape = view.shapes + particle->shapeIndex;
+		for ( int32_t k = 0; k < shape->vertexCount; ++k )
+		{
+			b3Vec3 r = b3RotateVector( particle->rotation, b3MulSV( particle->scale, shape->vertices[k] ) );
+			lowest = b3vMinFloat( lowest, distance( b3Add( particle->position, r ) ) );
+		}
+	}
+	return lowest;
+}
+
+// The mixed pile in a grid above floorHeight. Returns NULL on failure.
+static b3vPhysics* CreatePile( const b3vGeometry* geometry, float floorHeight )
+{
 	b3vPhysicsDef def = MakePhysicsDef( PILE_COUNT );
 	def.geometry = geometry;
 	b3vPhysics* physics = b3vPhysics_Create( &def );
-	VENSURE( physics != NULL );
+	if ( physics == NULL )
+	{
+		return NULL;
+	}
 	AddPileShapes( physics );
 
 	b3vRandom random = b3vMakeRandom( 21u, 3u );
@@ -599,32 +675,128 @@ static int PileStabilityTest( void )
 		int32_t column = i % 6;
 		int32_t row = ( i / 6 ) % 6;
 		int32_t layer = i / 36;
-		b3Vec3 position = { -0.75f + 0.3f * (float)column, 0.3f + 0.3f * (float)layer, -0.75f + 0.3f * (float)row };
+		b3Vec3 position = { -0.75f + 0.3f * (float)column, floorHeight + 0.3f + 0.3f * (float)layer,
+							-0.75f + 0.3f * (float)row };
 		b3vParticleDef particleDef = MakeParticleDef( i % 5, position );
 		b3Vec3 axis = { b3vRandomRange( &random, -1.0f, 1.0f ), 1.0f, b3vRandomRange( &random, -1.0f, 1.0f ) };
 		particleDef.rotation = b3MakeQuatFromAxisAngle( b3Normalize( axis ), b3vRandomRange( &random, -3.0f, 3.0f ) );
-		VENSURE( b3vPhysics_Spawn( physics, &particleDef, 1 ) == 1 );
+		if ( b3vPhysics_Spawn( physics, &particleDef, 1 ) != 1 )
+		{
+			b3vPhysics_Destroy( physics );
+			return NULL;
+		}
 	}
 
-	StepFrames( physics, 300 );
+	return physics;
+}
 
+static float MaxParticleSpeed( const b3vPhysics* physics )
+{
 	int32_t count = 0;
 	const b3vParticle* particles = b3vPhysics_GetParticles( physics, &count );
-	VENSURE( count == PILE_COUNT );
-
 	float maxSpeed = 0.0f;
-	float lowest = 1.0e30f;
 	for ( int32_t i = 0; i < count; ++i )
 	{
 		maxSpeed = b3vMaxFloat( maxSpeed, b3Length( particles[i].linearVelocity ) );
-		lowest = b3vMinFloat( lowest, PitSurfaceDistance( particles[i].position ) );
 	}
+	return maxSpeed;
+}
 
+static int PileStabilityTest( void )
+{
+	PitContext pit;
+	MakePit( &pit );
+	b3vGeometryDef geometryDef = MakeGeometryDef( PitProvider, &pit );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	b3vPhysics* physics = CreatePile( geometry, 0.0f );
+	VENSURE( physics != NULL );
+
+	StepFrames( physics, 300 );
+
+	float maxSpeed = MaxParticleSpeed( physics );
+	float lowest = LowestVertexDistance( physics, PitSurfaceDistance );
 	b3vPhysicsStats stats = b3vPhysics_GetStats( physics );
-	printf( "    pile: max speed %.3f m/s, lowest center %.3f m above the surface, resting %d\n", maxSpeed, lowest,
+	printf( "    pile: max speed %.3f m/s, lowest vertex %.4f m above the surface, resting %d\n", maxSpeed, lowest,
 			stats.restingCount );
+	VENSURE( stats.particleCount == PILE_COUNT );
 	VENSURE( maxSpeed < 0.5f );
-	VENSURE( lowest > -0.1f );
+	VENSURE( lowest >= -0.1f );
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
+// A resting pile must not creep into the terrain over 20 seconds.
+
+#define WALLED_FLOOR_HEIGHT 0.25f
+#define WALLED_HALF_WIDTH 1.0f
+
+// Flat terrain floor, whose distance field is exact, between four static box colliders.
+static float WalledFloorDistance( b3Vec3 p )
+{
+	float walls = b3vMinFloat( WALLED_HALF_WIDTH - fabsf( p.x ), WALLED_HALF_WIDTH - fabsf( p.z ) );
+	return b3vMinFloat( p.y - WALLED_FLOOR_HEIGHT, walls );
+}
+
+static int WalledPileCreepTest( void )
+{
+	TestPlaneContext plane = TestMakePlaneContext( Vec( 0.0f, 1.0f, 0.0f ), WALLED_FLOOR_HEIGHT );
+	b3vGeometryDef geometryDef = MakeGeometryDef( TestPlaneProvider, &plane );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	float offset = WALLED_HALF_WIDTH + 0.5f;
+	b3Vec3 sideX = { 0.5f, 3.0f, 2.0f };
+	b3Vec3 sideZ = { 2.0f, 3.0f, 0.5f };
+	b3vDynamicCollider walls[4];
+	walls[0] = b3vMakeBoxCollider( Vec( offset, 3.0f, 0.0f ), b3Quat_identity, sideX );
+	walls[1] = b3vMakeBoxCollider( Vec( -offset, 3.0f, 0.0f ), b3Quat_identity, sideX );
+	walls[2] = b3vMakeBoxCollider( Vec( 0.0f, 3.0f, offset ), b3Quat_identity, sideZ );
+	walls[3] = b3vMakeBoxCollider( Vec( 0.0f, 3.0f, -offset ), b3Quat_identity, sideZ );
+	b3vGeometry_SetColliders( geometry, walls, 4 );
+
+	b3vPhysics* physics = CreatePile( geometry, WALLED_FLOOR_HEIGHT );
+	VENSURE( physics != NULL );
+
+	StepFrames( physics, 1200 );
+
+	float lowest = LowestVertexDistance( physics, WalledFloorDistance );
+	b3vPhysicsStats stats = b3vPhysics_GetStats( physics );
+	printf( "    walled pile after 20 s: lowest vertex %.4f m above the surface, resting %d\n", lowest,
+			stats.restingCount );
+	VENSURE( stats.particleCount == PILE_COUNT );
+	VENSURE( lowest >= -0.05f );
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
+// The pit corners carry a few centimeters of static error from the one plane contact model, so the pit pile
+// is held to the P9 bound and must not sink further after it has settled.
+static int PitPileCreepTest( void )
+{
+	PitContext pit;
+	MakePit( &pit );
+	b3vGeometryDef geometryDef = MakeGeometryDef( PitProvider, &pit );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	b3vPhysics* physics = CreatePile( geometry, 0.0f );
+	VENSURE( physics != NULL );
+
+	StepFrames( physics, 300 );
+	float early = LowestVertexDistance( physics, PitSurfaceDistance );
+	StepFrames( physics, 900 );
+	float late = LowestVertexDistance( physics, PitSurfaceDistance );
+
+	printf( "    pit pile: lowest vertex %.4f m after 5 s, %.4f m after 20 s\n", early, late );
+	VENSURE( b3vPhysics_GetStats( physics ).particleCount == PILE_COUNT );
+	VENSURE( late >= -0.1f );
+	VENSURE( late >= early - 0.01f );
 
 	b3vPhysics_Destroy( physics );
 	b3vGeometry_Destroy( geometry );
@@ -648,7 +820,6 @@ static int DynamicColliderTest( void )
 
 	b3vPhysicsDef def = MakePhysicsDef( PEBBLE_COUNT );
 	def.geometry = geometry;
-	def.contactIterations = SETTLE_ITERATIONS;
 	b3vPhysics* physics = b3vPhysics_Create( &def );
 	VENSURE( physics != NULL );
 
@@ -697,6 +868,52 @@ static int DynamicColliderTest( void )
 	return 0;
 }
 
+// Candidate lists longer than the local query buffer must not hide a pushing collider.
+
+#define PASSIVE_COLLIDER_COUNT 70
+
+static int ManyColliderTest( void )
+{
+	b3vGeometryDef geometryDef = MakeGeometryDef( NULL, NULL );
+	b3vGeometry* geometry = b3vGeometry_Create( &geometryDef );
+	VENSURE( geometry != NULL );
+
+	b3vDynamicCollider colliders[PASSIVE_COLLIDER_COUNT + 1];
+	for ( int32_t i = 0; i < PASSIVE_COLLIDER_COUNT; ++i )
+	{
+		colliders[i] = b3vMakeBoxCollider( b3Vec3_zero, b3Quat_identity, Vec( 0.5f, 0.5f, 0.5f ) );
+		colliders[i].flags = B3V_COLLIDER_OCCLUDES_WIND;
+	}
+
+	// The face of the pushing box lies just behind the particle center.
+	b3vDynamicCollider* pusher = colliders + PASSIVE_COLLIDER_COUNT;
+	*pusher = b3vMakeBoxCollider( Vec( -0.25f, 0.0f, 0.0f ), b3Quat_identity, Vec( 0.2f, 0.5f, 0.5f ) );
+	pusher->flags = B3V_COLLIDER_PUSHES_PARTICLES;
+	pusher->linearVelocity = Vec( 3.0f, 0.0f, 0.0f );
+	b3vGeometry_SetColliders( geometry, colliders, PASSIVE_COLLIDER_COUNT + 1 );
+	VENSURE( b3vGeometry_GetStats( geometry ).colliderOverflows == 0 );
+	VENSURE( b3vGeometry_QueryCollidersAtPoint( geometry, b3Vec3_zero, NULL, 0 ) == PASSIVE_COLLIDER_COUNT + 1 );
+
+	b3vPhysicsDef def = MakePhysicsDef( 1 );
+	def.geometry = geometry;
+	def.gravity = b3Vec3_zero;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+
+	b3vParticleShape octahedron = b3vMakeOctahedronShape( 0.2f );
+	VENSURE( b3vPhysics_AddShape( physics, &octahedron ) == 0 );
+	VENSURE( SpawnOne( physics, 0, b3Vec3_zero ) == 1 );
+
+	b3vPhysics_Step( physics, TIME_STEP );
+
+	VENSURE( b3vPhysics_GetStats( physics ).colliderContacts == 1 );
+	VENSURE( Particle( physics, 0 )->linearVelocity.x > 1.0f );
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
 // P11
 
 static int WakeUpTest( void )
@@ -715,12 +932,12 @@ static int WakeUpTest( void )
 	b3vPhysicsDef def = MakePhysicsDef( 4 );
 	def.geometry = geometry;
 	def.turbulence = turbulence;
-	def.contactIterations = SETTLE_ITERATIONS;
 	b3vPhysics* physics = b3vPhysics_Create( &def );
 	VENSURE( physics != NULL );
 
 	b3vParticleShape leaf = b3vMakeLeafQuadShape( 0.1f, 0.15f, 0.005f );
-	b3vParticleShape rock = b3vMakeBoxShape( Vec( 0.1f, 0.08f, 0.1f ) );
+	b3vParticleShape rock = b3vMakeRockShape( 0.12f, 5u );
+	VENSURE( rock.type == (uint32_t)b3v_particleRock );
 	VENSURE( b3vPhysics_AddShape( physics, &leaf ) == 0 );
 	VENSURE( b3vPhysics_AddShape( physics, &rock ) == 1 );
 	VENSURE( SpawnOne( physics, 0, Vec( 0.0f, ground + 0.03f, 0.0f ) ) == 1 );
@@ -1113,13 +1330,18 @@ int VortexelPhysicsTest( void )
 	VRUN_SUBTEST( LayoutTest );
 	VRUN_SUBTEST( ShapeBuilderTest );
 	VRUN_SUBTEST( WeldingTest );
+	VRUN_SUBTEST( LargeInputWeldingTest );
 	VRUN_SUBTEST( RepresentativeNormalTest );
 	VRUN_SUBTEST( RestOnGroundTest );
 	VRUN_SUBTEST( SlopeSettlingTest );
+	VRUN_SUBTEST( SteepSlopeSlidingTest );
 	VRUN_SUBTEST( RestitutionTest );
 	VRUN_SUBTEST( ParticlePairTest );
 	VRUN_SUBTEST( PileStabilityTest );
+	VRUN_SUBTEST( WalledPileCreepTest );
+	VRUN_SUBTEST( PitPileCreepTest );
 	VRUN_SUBTEST( DynamicColliderTest );
+	VRUN_SUBTEST( ManyColliderTest );
 	VRUN_SUBTEST( WakeUpTest );
 	VRUN_SUBTEST( LifetimeTest );
 	VRUN_SUBTEST( ApiTest );
