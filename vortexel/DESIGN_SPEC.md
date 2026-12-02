@@ -3334,7 +3334,7 @@ apply (parallel):
             clear RESTING; restTime = 0
 ```
 
-Jacobi accumulation writes only particle `i`, so the result is identical for any thread partition. Momentum is conserved pairwise because both particles see the same symmetric pair terms.
+Jacobi accumulation writes only particle `i`, so the result is identical for any thread partition. Pairwise momentum is conserved for awake-awake pairs; resting particles absorb sub-threshold pushes as static support until an awake neighbor exceeds the wake threshold.
 
 ### 12.8 F. Rest settling
 
