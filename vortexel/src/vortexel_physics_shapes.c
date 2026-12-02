@@ -7,8 +7,9 @@
 
 #include <string.h>
 
-// Largest input b3vWeldVertices accepts. It bounds the stack bit set that remembers the kept points.
-#define B3V_WELD_MAX_POINTS 65536
+// Largest input whose unique points can be counted when they overflow the output of b3vWeldVertices. It bounds
+// the stack bit set that remembers the kept points.
+#define B3V_WELD_MAX_COUNTED_POINTS 65536
 
 static b3vParticleShape MakeShape( b3vParticleShapeType type, int32_t vertexCount )
 {
@@ -183,24 +184,13 @@ b3vParticleShape b3vMakeRockShape( float radius, uint32_t seed )
 	return shape;
 }
 
-int32_t b3vWeldVertices( const b3Vec3* points, int32_t count, float weldEps, b3Vec3* welded, int32_t capacity )
+// Unique count of at most B3V_WELD_MAX_COUNTED_POINTS points. The kept points are remembered apart from any output,
+// which may be smaller than the unique set.
+static int32_t CountUniquePoints( const b3Vec3* points, int32_t count, float epsSquared )
 {
-	if ( points == NULL || count <= 0 )
-	{
-		return 0;
-	}
-
-	if ( count > B3V_WELD_MAX_POINTS )
-	{
-		b3vLog( "b3vWeldVertices: %d points exceed the limit of %d", count, B3V_WELD_MAX_POINTS );
-		return -1;
-	}
-
-	// The kept points are remembered apart from the output, which may be smaller than the unique set.
-	uint64_t keptBits[B3V_WELD_MAX_POINTS / 64];
+	uint64_t keptBits[B3V_WELD_MAX_COUNTED_POINTS / 64];
 	memset( keptBits, 0, (size_t)( ( count + 63 ) / 64 ) * sizeof( uint64_t ) );
 
-	float epsSquared = weldEps * weldEps;
 	int32_t uniqueCount = 0;
 	for ( int32_t i = 0; i < count; ++i )
 	{
@@ -217,10 +207,49 @@ int32_t b3vWeldVertices( const b3Vec3* points, int32_t count, float weldEps, b3V
 		}
 
 		keptBits[i >> 6] |= (uint64_t)1 << ( i & 63 );
-		if ( welded != NULL && uniqueCount < capacity )
+		uniqueCount += 1;
+	}
+
+	return uniqueCount;
+}
+
+int32_t b3vWeldVertices( const b3Vec3* points, int32_t count, float weldEps, b3Vec3* welded, int32_t capacity )
+{
+	if ( points == NULL || count <= 0 )
+	{
+		return 0;
+	}
+
+	// While the output has room it holds every kept point, so points stream into it at any input size.
+	int32_t outputCapacity = welded != NULL ? b3vMaxInt( capacity, 0 ) : 0;
+	float epsSquared = weldEps * weldEps;
+	int32_t uniqueCount = 0;
+	for ( int32_t i = 0; i < count; ++i )
+	{
+		bool duplicate = false;
+		for ( int32_t j = 0; j < uniqueCount && duplicate == false; ++j )
 		{
-			welded[uniqueCount] = points[i];
+			duplicate = b3DistanceSquared( points[i], welded[j] ) <= epsSquared;
 		}
+
+		if ( duplicate )
+		{
+			continue;
+		}
+
+		if ( uniqueCount == outputCapacity )
+		{
+			if ( count > B3V_WELD_MAX_COUNTED_POINTS )
+			{
+				b3vLog( "b3vWeldVertices: %d points hold more than %d unique vertices", count, outputCapacity );
+				return -1;
+			}
+
+			// The first outputCapacity unique points are already written. Only the total remains.
+			return CountUniquePoints( points, count, epsSquared );
+		}
+
+		welded[uniqueCount] = points[i];
 		uniqueCount += 1;
 	}
 

@@ -337,10 +337,24 @@ static int LargeInputWeldingTest( void )
 						 ( corner & 4 ) != 0 ? 0.5f : -0.5f );
 	}
 
+	// The output only has to hold the unique points.
+	b3Vec3 welded[8];
+	int32_t weldedCount = b3vWeldVertices( points, DUPLICATE_POINT_COUNT, 1.0e-4f, welded, 8 );
+	bool firstWins = weldedCount == 8 && memcmp( welded, points, sizeof( welded ) ) == 0;
+
+	// A unique set that overflows the output of a large input cannot be counted.
+	b3Vec3 small[4];
+	small[3] = Vec( 9.0f, 9.0f, 9.0f );
+	int32_t overflowCount = b3vWeldVertices( points, DUPLICATE_POINT_COUNT, 1.0e-4f, small, 3 );
+
 	b3vParticleShape shape;
 	bool made = b3vMakeCustomShape( points, DUPLICATE_POINT_COUNT, 1.0e-4f, 0.0f, &shape );
 	free( points );
 
+	VENSURE( weldedCount == 8 );
+	VENSURE( firstWins );
+	VENSURE( overflowCount == -1 );
+	VENSURE( small[3].x == 9.0f );
 	VENSURE( made );
 	VENSURE( shape.vertexCount == 8 );
 	for ( int32_t i = 0; i < 8; ++i )
@@ -616,6 +630,42 @@ static int ParticlePairTest( void )
 	VENSURE( b3vPhysics_GetStats( physics ).particleContacts == 0 );
 
 	b3vPhysics_Destroy( physics );
+	return 0;
+}
+
+// Awake particles that keep pushing each other apart while slow must still reach the rest delay.
+static int SlowOverlapRestTest( void )
+{
+	float ground = 0.25f;
+	TestPlaneContext plane = TestMakePlaneContext( Vec( 0.0f, 1.0f, 0.0f ), ground );
+	b3vGeometryDef geometryDef = MakeGeometryDef( TestPlaneProvider, &plane );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	// A weak push keeps the correction above the wake length for far longer than the rest delay of 0.5 s.
+	b3vPhysicsDef def = MakePhysicsDef( 2 );
+	def.geometry = geometry;
+	def.particlePushFactor = 0.01f;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+
+	b3vParticleShape box = b3vMakeBoxShape( Vec( 0.1f, 0.1f, 0.1f ) );
+	VENSURE( b3vPhysics_AddShape( physics, &box ) == 0 );
+	VENSURE( SpawnOne( physics, 0, Vec( 0.0f, ground + 0.1f, 0.0f ) ) == 1 );
+	VENSURE( SpawnOne( physics, 0, Vec( 0.1f, ground + 0.1f, 0.0f ) ) == 1 );
+
+	StepFrames( physics, 60 );
+
+	const b3vParticle* a = Particle( physics, 0 );
+	const b3vParticle* b = Particle( physics, 1 );
+	// Pushed apart, but still overlapping
+	float distance = b3Distance( a->position, b->position );
+	VENSURE( 0.12f < distance && distance < 2.0f * box.inRadius );
+	VENSURE( ( a->flags & B3V_PARTICLE_RESTING ) != 0 );
+	VENSURE( ( b->flags & B3V_PARTICLE_RESTING ) != 0 );
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
 	return 0;
 }
 
@@ -1337,6 +1387,7 @@ int VortexelPhysicsTest( void )
 	VRUN_SUBTEST( SteepSlopeSlidingTest );
 	VRUN_SUBTEST( RestitutionTest );
 	VRUN_SUBTEST( ParticlePairTest );
+	VRUN_SUBTEST( SlowOverlapRestTest );
 	VRUN_SUBTEST( PileStabilityTest );
 	VRUN_SUBTEST( WalledPileCreepTest );
 	VRUN_SUBTEST( PitPileCreepTest );
