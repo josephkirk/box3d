@@ -7,9 +7,8 @@
 
 #include <string.h>
 
-// Largest input whose unique points can be counted when they overflow the output of b3vWeldVertices. It bounds
-// the stack bit set that remembers the kept points.
-#define B3V_WELD_MAX_COUNTED_POINTS 65536
+// Unique points b3vWeldVertices remembers on the stack once its output is full.
+#define B3V_WELD_EXTRA_POINTS 256
 
 static b3vParticleShape MakeShape( b3vParticleShapeType type, int32_t vertexCount )
 {
@@ -184,12 +183,27 @@ b3vParticleShape b3vMakeRockShape( float radius, uint32_t seed )
 	return shape;
 }
 
-// Unique count of at most B3V_WELD_MAX_COUNTED_POINTS points. The kept points are remembered apart from any output,
-// which may be smaller than the unique set.
+static bool HasNearbyPoint( const b3Vec3* kept, int32_t keptCount, b3Vec3 point, float epsSquared )
+{
+	for ( int32_t i = 0; i < keptCount; ++i )
+	{
+		if ( b3DistanceSquared( point, kept[i] ) <= epsSquared )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// Unique count for any set, remembering the kept points in a temporary bit set. Returns -1 when out of memory.
 static int32_t CountUniquePoints( const b3Vec3* points, int32_t count, float epsSquared )
 {
-	uint64_t keptBits[B3V_WELD_MAX_COUNTED_POINTS / 64];
-	memset( keptBits, 0, (size_t)( ( count + 63 ) / 64 ) * sizeof( uint64_t ) );
+	b3vBitSet kept = b3vCreateBitSet( count );
+	if ( kept.bits == NULL )
+	{
+		b3vLog( "b3vWeldVertices: out of memory while counting %d points", count );
+		return -1;
+	}
 
 	int32_t uniqueCount = 0;
 	for ( int32_t i = 0; i < count; ++i )
@@ -197,8 +211,7 @@ static int32_t CountUniquePoints( const b3Vec3* points, int32_t count, float eps
 		bool duplicate = false;
 		for ( int32_t j = 0; j < i && duplicate == false; ++j )
 		{
-			bool kept = ( keptBits[j >> 6] & ( (uint64_t)1 << ( j & 63 ) ) ) != 0;
-			duplicate = kept && b3DistanceSquared( points[i], points[j] ) <= epsSquared;
+			duplicate = b3vGetBit( &kept, j ) && b3DistanceSquared( points[i], points[j] ) <= epsSquared;
 		}
 
 		if ( duplicate )
@@ -206,10 +219,11 @@ static int32_t CountUniquePoints( const b3Vec3* points, int32_t count, float eps
 			continue;
 		}
 
-		keptBits[i >> 6] |= (uint64_t)1 << ( i & 63 );
+		b3vSetBit( &kept, i );
 		uniqueCount += 1;
 	}
 
+	b3vDestroyBitSet( &kept );
 	return uniqueCount;
 }
 
@@ -220,40 +234,38 @@ int32_t b3vWeldVertices( const b3Vec3* points, int32_t count, float weldEps, b3V
 		return 0;
 	}
 
-	// While the output has room it holds every kept point, so points stream into it at any input size.
+	// The kept points fill the output first and then the stack buffer, so most sets need no allocation.
+	b3Vec3 extra[B3V_WELD_EXTRA_POINTS];
 	int32_t outputCapacity = welded != NULL ? b3vMaxInt( capacity, 0 ) : 0;
+	int32_t outputCount = 0;
+	int32_t extraCount = 0;
 	float epsSquared = weldEps * weldEps;
-	int32_t uniqueCount = 0;
 	for ( int32_t i = 0; i < count; ++i )
 	{
-		bool duplicate = false;
-		for ( int32_t j = 0; j < uniqueCount && duplicate == false; ++j )
-		{
-			duplicate = b3DistanceSquared( points[i], welded[j] ) <= epsSquared;
-		}
-
-		if ( duplicate )
+		if ( HasNearbyPoint( welded, outputCount, points[i], epsSquared ) ||
+			 HasNearbyPoint( extra, extraCount, points[i], epsSquared ) )
 		{
 			continue;
 		}
 
-		if ( uniqueCount == outputCapacity )
+		if ( outputCount < outputCapacity )
 		{
-			if ( count > B3V_WELD_MAX_COUNTED_POINTS )
-			{
-				b3vLog( "b3vWeldVertices: %d points hold more than %d unique vertices", count, outputCapacity );
-				return -1;
-			}
-
-			// The first outputCapacity unique points are already written. Only the total remains.
+			welded[outputCount] = points[i];
+			outputCount += 1;
+		}
+		else if ( extraCount < B3V_WELD_EXTRA_POINTS )
+		{
+			extra[extraCount] = points[i];
+			extraCount += 1;
+		}
+		else
+		{
+			// The output is complete. Only the total remains.
 			return CountUniquePoints( points, count, epsSquared );
 		}
-
-		welded[uniqueCount] = points[i];
-		uniqueCount += 1;
 	}
 
-	return uniqueCount;
+	return outputCount + extraCount;
 }
 
 bool b3vMakeCustomShape( const b3Vec3* points, int32_t count, float weldEps, float inRadiusOverride, b3vParticleShape* shape )

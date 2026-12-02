@@ -342,10 +342,12 @@ static int LargeInputWeldingTest( void )
 	int32_t weldedCount = b3vWeldVertices( points, DUPLICATE_POINT_COUNT, 1.0e-4f, welded, 8 );
 	bool firstWins = weldedCount == 8 && memcmp( welded, points, sizeof( welded ) ) == 0;
 
-	// A unique set that overflows the output of a large input cannot be counted.
-	b3Vec3 small[4];
-	small[3] = Vec( 9.0f, 9.0f, 9.0f );
-	int32_t overflowCount = b3vWeldVertices( points, DUPLICATE_POINT_COUNT, 1.0e-4f, small, 3 );
+	// The count stays exact without an output and with one that is too small.
+	int32_t queryCount = b3vWeldVertices( points, DUPLICATE_POINT_COUNT, 1.0e-4f, NULL, 0 );
+	b3Vec3 small[5];
+	small[4] = Vec( 9.0f, 9.0f, 9.0f );
+	int32_t smallCount = b3vWeldVertices( points, DUPLICATE_POINT_COUNT, 1.0e-4f, small, 4 );
+	bool smallWritten = memcmp( small, points, 4 * sizeof( b3Vec3 ) ) == 0 && small[4].x == 9.0f;
 
 	b3vParticleShape shape;
 	bool made = b3vMakeCustomShape( points, DUPLICATE_POINT_COUNT, 1.0e-4f, 0.0f, &shape );
@@ -353,8 +355,9 @@ static int LargeInputWeldingTest( void )
 
 	VENSURE( weldedCount == 8 );
 	VENSURE( firstWins );
-	VENSURE( overflowCount == -1 );
-	VENSURE( small[3].x == 9.0f );
+	VENSURE( queryCount == 8 );
+	VENSURE( smallCount == 8 );
+	VENSURE( smallWritten );
 	VENSURE( made );
 	VENSURE( shape.vertexCount == 8 );
 	for ( int32_t i = 0; i < 8; ++i )
@@ -1215,6 +1218,67 @@ static void FailingFree( void* memory, size_t size, void* context )
 	free( ( (void**)memory )[-1] );
 }
 
+// Unique points beyond the output and the 256 point stack buffer are counted with a temporary heap bit set.
+
+#define WELD_STACK_POINTS 256
+
+typedef struct WeldRun
+{
+	int32_t count;
+	int32_t allocationCalls;
+	int64_t leakedBytes;
+} WeldRun;
+
+// Welds with an allocator that counts its calls and fails the call at failIndex.
+static WeldRun RunWeld( const b3Vec3* points, int32_t count, b3Vec3* welded, int32_t capacity, int32_t failIndex )
+{
+	FailingAllocator state = { 0, failIndex };
+	b3vAllocator allocator = { FailingAlloc, FailingFree, &state };
+	b3vSetAllocator( &allocator );
+	WeldRun run;
+	run.count = b3vWeldVertices( points, count, 1.0e-4f, welded, capacity );
+	run.allocationCalls = state.callCount;
+	run.leakedBytes = b3vGetByteCount();
+	b3vSetAllocator( NULL );
+	return run;
+}
+
+// A large input that cycles through uniqueCount distinct points.
+static void FillCycle( b3Vec3* points, int32_t uniqueCount )
+{
+	for ( int32_t i = 0; i < DUPLICATE_POINT_COUNT; ++i )
+	{
+		points[i] = Vec( (float)( i % uniqueCount ), 0.0f, 0.0f );
+	}
+}
+
+static int WeldFallbackTest( void )
+{
+	VENSURE( b3vGetByteCount() == 0 );
+	b3Vec3* points = (b3Vec3*)malloc( DUPLICATE_POINT_COUNT * sizeof( b3Vec3 ) );
+	VENSURE( points != NULL );
+	b3Vec3 welded[4];
+
+	// The output and the stack buffer are exactly full, so nothing is allocated.
+	FillCycle( points, WELD_STACK_POINTS + 4 );
+	WeldRun full = RunWeld( points, DUPLICATE_POINT_COUNT, welded, 4, 0 );
+
+	// One more unique point needs the bit set. A failed allocation is the only error.
+	FillCycle( points, WELD_STACK_POINTS + 5 );
+	WeldRun starved = RunWeld( points, DUPLICATE_POINT_COUNT, welded, 4, 0 );
+	WeldRun counted = RunWeld( points, DUPLICATE_POINT_COUNT, welded, 4, -1 );
+	bool written = memcmp( welded, points, sizeof( welded ) ) == 0;
+	WeldRun query = RunWeld( points, DUPLICATE_POINT_COUNT, NULL, 0, -1 );
+	free( points );
+
+	VENSURE( full.count == WELD_STACK_POINTS + 4 && full.allocationCalls == 0 );
+	VENSURE( starved.count == -1 && starved.leakedBytes == 0 );
+	VENSURE( counted.count == WELD_STACK_POINTS + 5 && counted.allocationCalls == 1 && counted.leakedBytes == 0 );
+	VENSURE( written );
+	VENSURE( query.count == WELD_STACK_POINTS + 5 && query.leakedBytes == 0 );
+	return 0;
+}
+
 #define BENCHMARK_COUNT 10000
 #define BENCHMARK_FRAMES 60
 
@@ -1396,6 +1460,7 @@ int VortexelPhysicsTest( void )
 	VRUN_SUBTEST( WakeUpTest );
 	VRUN_SUBTEST( LifetimeTest );
 	VRUN_SUBTEST( ApiTest );
+	VRUN_SUBTEST( WeldFallbackTest );
 	VRUN_SUBTEST( MemoryTest );
 	VRUN_SUBTEST( DeterminismTest );
 
