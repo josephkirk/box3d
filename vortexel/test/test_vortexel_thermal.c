@@ -351,7 +351,7 @@ static int ForcedPrecedenceAndReset( void )
 	quick.burnDuration = 0.1f;
 	VENSURE( b3vThermal_AddNodes( thermal, &quick, 1 ) == 0 );
 
-	// Extinguish wins over ignite, and an idle node is not affected by it.
+	// Extinguish wins over ignite: the idle node stays idle and reports no event.
 	b3vThermal_IgniteNode( thermal, 0 );
 	b3vThermal_ExtinguishNode( thermal, 0 );
 	b3vThermal_Step( thermal, TEST_DT );
@@ -405,10 +405,89 @@ static int ForcedPrecedenceAndReset( void )
 	return 0;
 }
 
+// Requests an extinguish of the node at the origin, directly or through a heat source.
+static void QueueExtinguish( b3vThermal* thermal, bool fromSource )
+{
+	if ( fromSource )
+	{
+		AddSource( thermal, b3v_heatForcedExtinguish, b3Vec3_zero, 0.1f, 0.0f, 0.0f );
+	}
+	else
+	{
+		b3vThermal_ExtinguishNode( thermal, 0 );
+	}
+}
+
+static int IsUntouchedIdle( const b3vThermal* thermal )
+{
+	b3vThermalNode node = b3vThermal_GetNode( thermal, 0 );
+	VENSURE( node.state == b3v_thermalIdle );
+	VENSURE( node.heatAccum == 0.0f );
+	VENSURE( node.flags == 0 );
+	VENSURE( b3vThermal_GetEvents( thermal ).count == 0 );
+	return 0;
+}
+
+static int ExtinguishOverridesExposure( bool fromSource )
+{
+	b3vThermalDef def = b3vDefaultThermalDef();
+	b3vThermal* thermal = b3vThermal_Create( &def );
+	VENSURE( thermal != NULL );
+	// One step of any exposure used here is enough to ignite the target.
+	b3vThermalNodeDef target = MakeNodeDef( 0.0f, 0.0f, 0.0f );
+	target.igniteTime = 0.01f;
+	VENSURE( b3vThermal_AddNodes( thermal, &target, 1 ) == 0 );
+	VENSURE( AddNode( thermal, 1.0f, 0.0f, 0.0f ) == 1 );
+
+	// Heat source against extinguish.
+	VENSURE( AddSource( thermal, b3v_heatRise, b3Vec3_zero, 0.1f, 1000.0f, 0.0f ) );
+	QueueExtinguish( thermal, fromSource );
+	b3vThermal_Step( thermal, TEST_DT );
+	VENSURE( IsUntouchedIdle( thermal ) == 0 );
+
+	// Heat source and both kinds of forced ignition against extinguish.
+	VENSURE( AddSource( thermal, b3v_heatRise, b3Vec3_zero, 0.1f, 1000.0f, 0.0f ) );
+	VENSURE( AddSource( thermal, b3v_heatForcedIgnite, b3Vec3_zero, 0.1f, 0.0f, 0.0f ) );
+	b3vThermal_IgniteNode( thermal, 0 );
+	QueueExtinguish( thermal, fromSource );
+	b3vThermal_Step( thermal, TEST_DT );
+	VENSURE( IsUntouchedIdle( thermal ) == 0 );
+
+	// Burning neighbor against extinguish.
+	b3vThermal_IgniteNode( thermal, 1 );
+	b3vThermal_Step( thermal, TEST_DT );
+	VENSURE( b3vThermal_GetNode( thermal, 1 ).state == b3v_thermalBurning );
+	QueueExtinguish( thermal, fromSource );
+	b3vThermal_Step( thermal, TEST_DT );
+	VENSURE( IsUntouchedIdle( thermal ) == 0 );
+	VENSURE( b3vThermal_GetNode( thermal, 1 ).state == b3v_thermalBurning );
+
+	// The request lasts one step, after which the same neighbor ignites the target.
+	b3vThermal_Step( thermal, TEST_DT );
+	VENSURE( HasSingleEvent( thermal, 0, b3v_thermalEventIgnited ) );
+
+	// A wet idle node keeps drying but gains no exposure.
+	QueueExtinguish( thermal, fromSource );
+	b3vThermal_Step( thermal, TEST_DT );
+	VENSURE( b3vThermal_GetNode( thermal, 0 ).heatAccum == -target.igniteTime );
+	VENSURE( AddSource( thermal, b3v_heatRise, b3Vec3_zero, 0.1f, 1000.0f, 0.0f ) );
+	QueueExtinguish( thermal, fromSource );
+	b3vThermal_Step( thermal, TEST_DT );
+	b3vThermalNode node = b3vThermal_GetNode( thermal, 0 );
+	VENSURE( node.state == b3v_thermalIdle );
+	VENSURE_SMALL( node.heatAccum - ( -target.igniteTime + def.coolingRate * TEST_DT ), 1.0e-6f );
+	VENSURE( b3vThermal_GetEvents( thermal ).count == 0 );
+
+	b3vThermal_Destroy( thermal );
+	return 0;
+}
+
 static int ForcedSources( void )
 {
 	VENSURE( ForcedIgniteAndExtinguish() == 0 );
 	VENSURE( ForcedPrecedenceAndReset() == 0 );
+	VENSURE( ExtinguishOverridesExposure( false ) == 0 );
+	VENSURE( ExtinguishOverridesExposure( true ) == 0 );
 	return 0;
 }
 
