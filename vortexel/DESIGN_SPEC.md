@@ -2298,9 +2298,30 @@ B3V_API void b3vBridge_Destroy( b3vBridge* bridge );
 B3V_API int32_t b3vBridge_ProvideTriangles( b3AABB localBounds, b3vTriangleCursor* cursor, b3vTriangle* triangles,
 											int32_t capacity, void* context );
 
-/// Call after editing static geometry in place (same shape ids and transforms) so a region gathered
-/// across frames restarts instead of mixing old and new triangles.
+/// Must be called after any mutation of static geometry that the bridge rasterizes: creating or
+/// destroying static shapes or bodies, moving static bodies, and editing mesh, height-field, hull or
+/// compound data in place. A region being gathered across frames then restarts instead of mixing old
+/// and new triangles (Section 13.2).
 B3V_API void b3vBridge_NotifyStaticChanged( b3vBridge* bridge );
+
+/// Cumulative triangle-provider counters, for tests and profiling.
+typedef struct b3vBridgeStats
+{
+	/// Broadphase collections (one per region start or restart).
+	int32_t regionStarts;
+	/// Calls that resumed a cached region.
+	int32_t regionResumes;
+	/// Resumes rejected by the revision, validity or fingerprint check.
+	int32_t regionRestarts;
+	/// Calls that wrote nothing because the budget could not cover their setup.
+	int32_t stalledCalls;
+	/// Shapes skipped: scratch overflow or a mesh deeper than B3V_BRIDGE_BVH_STACK - 1 levels.
+	int32_t droppedShapes;
+	/// Mesh BVH nodes popped.
+	int64_t bvhNodesPopped;
+} b3vBridgeStats;
+
+B3V_API b3vBridgeStats b3vBridge_GetStats( const b3vBridge* bridge );
 
 /// Colliders for moving shapes, thin statics and static primitives overlapping localBounds.
 /// Writes up to capacity colliders and returns the total found.
@@ -2487,7 +2508,8 @@ GPU mirror (HLSL/GLSL `std430`): `float3 position; float radius; float4 rotation
 | Internal `b3vBlockMeta` | 16 | 4 | blockX 0, blockY 4, blockZ 8, occupiedCount 12 (`uint16_t`), flags 14 (`uint16_t`) |
 | Internal `b3vFrameRegion` | 16 | 4 | slot 0, triStart 4, triCount 8, flags 12 |
 | `b3vTriangleCursor` | 56 | 8 | state 0, sourceRevision 32, workBudget 40, workSpent 44, done 48 |
-| Internal `b3vActiveRegion` | 80 | 8 | cursor 0, slot 56, blockX 60, blockY 64, blockZ 68, emitted 72, active 76 |
+| Internal `b3vActiveRegion` | 88 | 8 | cursor 0, revision 56, slot 64, blockX 68, blockY 72, blockZ 76, emitted 80, active 84 |
+| Internal `b3vBridgeRegion` | 336 | 8 | ticket 0, fingerprint 8, staticRevision 16, shapeCount 24, shapeIdx 28, meshBvhStack 32, meshBvhTop 288, leafNode 292, leafTriOffset 296, compoundChildIdx 300, compoundSubcursor 304, rowOffset 308, columnOffset 312, cellTriangle 316, faceIndex 320, fanTriangle 324, written 328, padding 332 |
 
 Every size and every offset in this table has a `B3V_STATIC_ASSERT` next to its struct definition (internal structs assert in `vortexel_internal.h`).
 
@@ -2632,7 +2654,9 @@ The triangle provider calls into Box3D, so the gather is serial on the thread ca
 - each height-field cell, hull face or compound child examined;
 - each candidate triangle examined, written or not.
 
-The setup cost (1 plus the collected shapes) is charged whole or not at all. A call whose budget cannot cover it is a stalled call (Section 7.2 typedef). `b3vSystem_Create` requires `geometry.maxGatherWorkPerFrame >= bridge.shapeScratchCapacity + 64`, so a frame's full budget always covers the setup.
+The setup cost of a call is charged whole or not at all. It is `1 + shapeCount` for a region start (one broadphase collection) and `1 + shapeCount` for a resume (the validation of Section 13.2). A call whose budget cannot cover it is a stalled call (Section 7.2 typedef). `b3vSystem_Create` requires `geometry.maxGatherWorkPerFrame >= bridge.shapeScratchCapacity + 64`, so a frame's full budget always covers the setup and leaves at least 63 units of forward progress.
+
+**Mutation contract.** Static geometry is expected to stay fixed while a region is being gathered. Code that mutates static geometry must call `b3vBridge_NotifyStaticChanged`: creating or destroying static shapes, moving static bodies, and editing mesh, height-field, hull or compound data in place. Without the call, the bridge still detects destroyed shapes (`b3Shape_IsValid`), moved bodies and replaced data blocks through its fingerprint (Section 13.2). It cannot see a new shape created inside a region that is already being gathered, or an in-place data edit that keeps the identity fields. Custom providers follow the same rule through `sourceRevision`.
 
 ```
 regions = 0; triangles = 0; staged = 0; work = 0; handoff = -1
@@ -2640,25 +2664,29 @@ left()     = min(maxTrianglesPerFrame - triangles, triangleStagingCapacity - sta
 workLeft() = maxGatherWorkPerFrame - work
 query(B)   = [ (7B - 2) * h - eps, (7B + 6 + 2) * h + eps ]        // interior + band, eps = 1e-4 m
 
-Gather(B, cursor, emitted, out):                                   // one provider call
-    cap = min(left(), maxTrianglesPerRegion - emitted)
+Gather(B, cursor, out):                                           // one provider call
     cursor.workBudget = workLeft(); cursor.workSpent = 0
     if provider == NULL: cursor.done = true; return 0
-    n = provider(query(B), &cursor, out, cap, ctx)
-    B3_ASSERT(0 <= n <= cap and 0 <= cursor.workSpent <= cursor.workBudget)
-    work += cursor.workSpent; triangles += n; staged += n
-    if not cursor.done and emitted + n == maxTrianglesPerRegion:  // safety limit only
-        stats.truncatedRegions++; cursor.done = true
+    n = provider(query(B), &cursor, out, left(), ctx)
+    B3_ASSERT(0 <= n <= left() and 0 <= cursor.workSpent <= cursor.workBudget)
+    work += cursor.workSpent
     return n
 stalled(cursor, n) = (n == 0 and cursor.workSpent == 0 and not cursor.done)
+ApplyRegionCap(cursor, emitted, n):                                // only after the restart check
+    if emitted + n > maxTrianglesPerRegion or (emitted + n == maxTrianglesPerRegion and not cursor.done):
+        n = maxTrianglesPerRegion - emitted                         // the slice tail is ignored
+        stats.truncatedRegions++; cursor.done = true
+    triangles += n; staged += n
+    return n
 
 // 1. Resume the active region first.
 if active.active and left() > 0 and workLeft() > 0:
-    rev0 = active.cursor.sourceRevision
-    n = Gather(active block, active.cursor, active.emitted, staging + 0)
+    n = Gather(active block, active.cursor, staging + 0)
     if not stalled(active.cursor, n):
-        restart = active.cursor.sourceRevision != rev0           // edit or reorder detected by the provider
-        if restart: stats.regionRestarts++; active.emitted = 0
+        restart = active.cursor.sourceRevision != active.revision   // checked BEFORE emitted or the cap is used
+        if restart:
+            stats.regionRestarts++; active.emitted = 0; active.revision = active.cursor.sourceRevision
+        n = ApplyRegionCap(active.cursor, active.emitted, n)        // cap against the post-restart count
         active.emitted += n
         frameRegions[0] = { active.slot, 0, n,
                             ACTIVE_SCRATCH | (restart ? FIRST_SLICE : 0) | (active.cursor.done ? FINAL_SLICE : 0) }
@@ -2670,27 +2698,28 @@ if active.active and left() > 0 and workLeft() > 0:
 while not active.active and queue not empty and regions < maxRegionsPerFrame and left() > 0 and workLeft() > 0:
     s = queue.front; B = absolute block of slot s in the current window
     cursor = { 0 }; start = staged
-    n = Gather(B, cursor, 0, staging + start)
+    n = Gather(B, cursor, staging + start)
     if stalled(cursor, n): break                                   // s stays queued
     queue.pop; clear enqueuedBits[s]
+    n = ApplyRegionCap(cursor, 0, n)
     frameRegions[regions] = { s, start, n, FIRST_SLICE | (cursor.done ? FINAL_SLICE : 0) }
     rootRefs[start + t] = b3vMakeRootTriRef(start + t) for t in 0 .. n-1
     regions++
     if not cursor.done:                                            // becomes the active region
         handoff = regions - 1
-        active = { cursor, s, B, emitted = n, active = 1 }
+        active = { cursor, revision = cursor.sourceRevision, s, B, emitted = n, active = 1 }
         break
 stats.gatherWork = work
 ```
 
 Rules:
 
-- **Budgets.** `triangles <= maxTrianglesPerFrame` and `work <= maxGatherWorkPerFrame` hold for every frame. The provider never writes past `cap` and never spends past `workBudget`, and the first region of a frame is gathered with the same `cap`. A region with `T` triangles finishes in `ceil(T / maxTrianglesPerFrame)` frames when work is not the limit.
+- **Budgets.** `triangles <= maxTrianglesPerFrame` and `work <= maxGatherWorkPerFrame` hold for every frame. The provider never writes past `left()` and never spends past `workBudget`, and the first region of a frame is gathered with the same limits. A region with `T` triangles finishes in `ceil(T / maxTrianglesPerFrame)` frames when work is not the limit.
 - **Scratch.** The resumed region is always `frameRegions[0]` and uses `activeRegionScratch` (flag `ACTIVE_SCRATCH`). New regions use `rasterScratch[r]`. Phase 3 initializes a scratch (Section 9.7) only for `FIRST_SLICE` regions, so a resumed slice continues from the values its earlier slices left.
 - **Handoff.** A new region that ends the frame not done (`handoff`) rasterizes into `rasterScratch[handoff]`. After the phase 4 commit, phase 4b copies that scratch (2,744 bytes) into `activeRegionScratch`. The copy runs after region 0 has been committed, so the two never conflict, and at most one region is active at any time.
 - **Commit.** Phase 4 commits only `FINAL_SLICE` regions. Until then, readers see the block as it was before the region started.
 - **Same result as unsliced.** Slices visit the provider's set in one fixed order, and phase 3 applies the Section 9.7 update rule in that order. A region gathered across frames therefore produces codes bit-identical to the same region gathered in one call (G7).
-- **Restart on source change.** The provider recomputes `sourceRevision` on every call, including resumes (Section 13.2). On a mismatch it restarts the set from the beginning, so the triangles of that call are the start of the new set: the slice is flagged `FIRST_SLICE` and the scratch is reset. Same-count edits and reorders are detected because the revision fingerprints shape ids, body transforms and shape data, not counts.
+- **Restart on source change.** The provider validates its cached region on every resume (Section 13.2). On a mismatch it restarts the set from the beginning with a new `sourceRevision`, so the triangles of that call are the start of the new set: the slice is flagged `FIRST_SLICE` and the scratch is reset. Geometry compares `cursor.sourceRevision` with `active.revision` first, and only then resets `active.emitted` and applies `maxTrianglesPerRegion`. A restarted slice is therefore never capped against the old set's count, and never marked truncated or done because of it. Same-count edits and reorders are detected through the bridge's static revision and fingerprint, not through counts.
 - **Stalls.** A stalled call changes nothing. A new region stays queued and the frame's gather ends.
 - **Scrolling** drops the active region when its block leaves the window (Section 9.4). `RequestBuild` may enqueue the active slot again; it is processed again after the active region completes, which is correct.
 - **Build completion.** `b3vGeometry_IsBuildComplete` is false while `active.active`, and `stats.queuedRegions` counts the active region.
@@ -3318,86 +3347,141 @@ Steps A-F run through `b3vRunParallelFor` with `minRange = 256`. No step writes 
 
 ### 13.1 Creation
 
-Asserts `b3World_IsValid(worldId)` and `b3GetLengthUnitsPerMeter() == 1.0f`. Allocates the shape id scratch (`shapeScratchCapacity * sizeof(b3ShapeId)`) and the BVH traversal stack (`B3V_BRIDGE_BVH_STACK = 256` entries of `int32_t`, 1,024 bytes). Sets `staticRevision = 1`; `b3vBridge_NotifyStaticChanged` increments it.
+Asserts `b3World_IsValid(worldId)` and `b3GetLengthUnitsPerMeter() == 1.0f`. Allocates the shape id scratch used by collider and wind queries (`shapeScratchCapacity * sizeof(b3ShapeId)`), the region shape list `regionShapes` (`shapeScratchCapacity * sizeof(b3ShapeId)`), and one `b3vBridgeRegion` (336 bytes, below). Sets `staticRevision = 1` and `nextTicket = 1`; `b3vBridge_NotifyStaticChanged` increments `staticRevision`.
 
 ### 13.2 `b3vBridge_ProvideTriangles`
 
-The bridge iterates the overlapping static shapes in ascending `b3StoreShapeId` order, and the triangles of each shape in a fixed order. It can stop after any unit of work and resume at exactly that point, without re-visiting earlier shapes, leaves, cells or faces. Every call charges work units as defined in Section 9.6.
+The bridge gathers one region at a time across calls. It collects and sorts the region's static shapes **once, when the region starts**, and caches them in `regionShapes`. Every later slice of the same region resumes directly from `regionShapes[shapeIdx]` and from the traversal state saved in the bridge, without re-running `b3World_OverlapAABB` or the sort. Per-slice extraction (BVH nodes, cells, faces, children, triangles) is strictly bounded by `workBudget` and `capacity` (work units, Section 9.6).
 
-Cursor state layout (all zero is the start of the set):
+Resume state (internal to `vortexel_box3d_bridge.c`, allocated once, keyed to the region by `ticket`):
 
-| Word | Bits 0-31 | Bits 32-63 |
-|---|---|---|
-| `state[0]` | `shapeIndex`: position in the sorted shape list | `childIndex`: compound child (compounds only) |
-| `state[1]` | mesh: `resumeNode`; height field: `rowOffset`; hull: `faceIndex` | mesh: `leafTriangle`; height field: `columnOffset`; hull: `fanTriangle` |
-| `state[2]` | height field: `cellTriangle` (0 or 1); otherwise 0 | 0 |
-| `state[3]` | triangles written for this cursor so far (diagnostic) | |
+```c
+#define B3V_BRIDGE_BVH_STACK 64
+
+typedef struct b3vBridgeRegion
+{
+	uint64_t ticket;			// nonzero while a region is cached; equals cursor->state[0]
+	uint64_t fingerprint;		// region fingerprint computed at region start
+	uint64_t staticRevision;	// bridge->staticRevision at region start
+	int32_t shapeCount;			// entries in regionShapes
+	int32_t shapeIdx;			// current shape
+	int32_t meshBvhStack[B3V_BRIDGE_BVH_STACK];
+	int32_t meshBvhTop;			// entries on the stack; -1 before the current mesh starts
+	int32_t leafNode;			// leaf being emitted, or -1
+	int32_t leafTriOffset;		// next triangle inside leafNode
+	int32_t compoundChildIdx;	// current compound child
+	int32_t compoundSubcursor;	// 0: child not started, 1: child in progress
+	int32_t rowOffset;			// height field, relative to the clipped minimum row
+	int32_t columnOffset;
+	int32_t cellTriangle;		// 0 or 1
+	int32_t faceIndex;			// hull
+	int32_t fanTriangle;
+	int32_t written;			// triangles written for the region so far
+	int32_t padding;
+} b3vBridgeRegion;
+
+B3V_STATIC_ASSERT( sizeof( b3vBridgeRegion ) == 336, "b3vBridgeRegion must be 336 bytes" );
+```
+
+The cursor carries only the key: `state[0] = ticket` (0 means a fresh cursor), `state[1] = shapeIdx | ((uint64_t)written << 32)` (a diagnostic copy), `state[2] = state[3] = 0`. `ResetSubcursor()` sets `meshBvhTop = -1`, `leafNode = -1` and every other sub-cursor field to 0.
 
 ```
 b3vBridge_ProvideTriangles(localBounds, cursor, triangles, capacity, bridge):
-    W = cursor->workBudget; spent = 0; written = 0
-    // Setup: collect, sort and fingerprint the overlapping static shapes (charged whole).
-    worldBox = b3vLocalToWorldAABB(anchor, localBounds)
-    b3World_OverlapAABB(worldId, worldBox, staticFilter, Collect, bridge) into shapeScratch
-        Collect keeps shapes whose body type is b3_staticBody, not sensors, and whose
-        filter.categoryBits & thinCategoryBits == 0; stops at shapeScratchCapacity (counts the rest as dropped)
-    sort ids ascending by b3StoreShapeId
-    setup = 1 + idCount
-    if setup > W: cursor->workSpent = 0; return 0                      // stalled: cursor unchanged
-    spent = setup
-    rev = Fingerprint(staticRevision, ids) | 1                         // never 0
-    if cursor->sourceRevision != rev:                                  // fresh cursor, or the source changed
-        cursor->state = { 0 }; cursor->sourceRevision = rev; cursor->done = false
-    for shapeIndex from state[0].lo while shapeIndex < idCount:
-        id = ids[shapeIndex]; xf = b3Body_GetTransform(b3Shape_GetBody(id))
+    W = cursor->workBudget; spent = 0; written = 0; R = bridge->region
+    if cursor->state[0] != 0 and cursor->state[0] == R.ticket:
+        // Resume: validate the cached region (setup, charged whole), no broadphase, no sort.
+        setup = 1 + R.shapeCount
+        if setup > W: stats.stalledCalls++; cursor->workSpent = 0; return 0          // cursor unchanged
+        spent = setup
+        valid = bridge->staticRevision == R.staticRevision
+                and every regionShapes[k] passes b3Shape_IsValid
+                and Fingerprint(regionShapes, current body transforms) == R.fingerprint
+        if valid: stats.regionResumes++
+        else:
+            stats.regionRestarts++; R.ticket = 0
+            if not StartRegion(): cursor->state = { 0 }; cursor->sourceRevision = 0    // restart next call
+                                  cursor->done = false; cursor->workSpent = spent; return 0
+    else:
+        if not StartRegion(): stats.stalledCalls++; cursor->workSpent = 0; return 0   // cursor unchanged
+    while R.shapeIdx < R.shapeCount:
+        id = regionShapes[R.shapeIdx]; xf = b3Body_GetTransform(b3Shape_GetBody(id))
         shapeBox = local AABB in shape space: transform the 8 corners of localBounds with
                    b3InvTransformWorldPoint(xf, b3vToWorld(anchor, corner)) and take min/max
-        r = EmitShape(id, xf, shapeBox)                                // resumes from state[0].hi, state[1], state[2]
-        if r == STOPPED: save shapeIndex into state[0].lo; cursor->workSpent = spent; return written
-        shapeIndex++; state[0].hi = 0; state[1] = 0; state[2] = 0
-    cursor->done = true; cursor->workSpent = spent; return written
+        if EmitShape(id, xf, shapeBox) == STOPPED:
+            cursor->state[1] = R.shapeIdx | ((uint64_t)R.written << 32)
+            cursor->workSpent = spent; return written
+        R.shapeIdx++; ResetSubcursor()
+    cursor->done = true; R.ticket = 0                                  // region released
+    cursor->workSpent = spent; return written
+
+StartRegion():                                                         // the only broadphase of a region
+    worldBox = b3vLocalToWorldAABB(anchor, localBounds)
+    b3World_OverlapAABB(worldId, worldBox, staticFilter, Collect, bridge) into regionShapes
+        Collect keeps shapes whose body type is b3_staticBody, not sensors, and whose
+        filter.categoryBits & thinCategoryBits == 0; stops at shapeScratchCapacity (droppedShapes counts the rest)
+    sort regionShapes ascending by b3StoreShapeId; count = number collected
+    if spent + 1 + count > W: R.ticket = 0; return false
+    spent += 1 + count; stats.regionStarts++
+    R = { ticket = bridge->nextTicket++, fingerprint = Fingerprint(regionShapes, transforms),
+          staticRevision = bridge->staticRevision, shapeCount = count, shapeIdx = 0, written = 0 }; ResetSubcursor()
+    cursor->state = { R.ticket, 0, 0, 0 }; cursor->done = false
+    cursor->sourceRevision = Mix64(R.ticket, R.fingerprint) | 1        // new value on every start, never 0
+    return true
 
 Fingerprint: 64-bit FNV-1a (offset basis 14695981039346656037, prime 1099511628211, a static helper in
-    vortexel_box3d_bridge.c) over staticRevision, then for each id in sorted order:
+    vortexel_box3d_bridge.c) over staticRevision, then for each id in regionShapes order:
     b3StoreShapeId(id), b3Shape_GetType(id), the bit patterns of the body transform (b3Pos components
     in their stored precision, quaternion components), and the shape data identity:
-    mesh: data->hash, data->byteCount and the scale bits; height field: hash and byteCount;
-    hull: hash and byteCount; compound: byteCount, nodeCount, capsuleCount, hullCount, meshCount, sphereCount
-    (spheres and capsules contribute only their id and transform)
+    mesh:         data pointer, data->hash, data->byteCount, scale bits
+    height field: pointer, hash, byteCount
+    hull:         pointer, hash, byteCount
+    compound:     pointer, bounds (6 floats), byteCount, nodeCount, capsuleCount, hullCount, meshCount, sphereCount
+    sphere, capsule: id and transform only
+Mix64(a, b): x = a ^ (b * 0x9E3779B97F4A7C15); x ^= x >> 30; x *= 0xBF58476D1CE4E5B9;
+    x ^= x >> 27; x *= 0x94D049BB133111EB; x ^= x >> 31; return x   (splitmix64 finalizer, static helper)
 
-Spend(k): if spent + k > W: return STOPPED (state saved at the current position) else spent += k
+Spend(k): if spent + k > W: return STOPPED (current position kept) else spent += k
 Emit(a, b, c, childTransform): if written == capacity: return STOPPED (resume at this triangle)
     world = b3TransformWorldPoint(xf, b3TransformPoint(childTransform, v)) per vertex; local = b3vToLocal(anchor, world)
-    triangles[written++] = { la, lb, lc }; state[3]++
+    triangles[written++] = { la, lb, lc }; R.written++
 ```
 
-Each candidate triangle costs one unit: `Spend(1)` first, then `Emit` when it overlaps the box. If `Emit` stops, the position stays at that triangle and the unit is charged again on resume. That is at most one unit per slice, and the budget still holds because it is charged inside the new call. Per shape type:
+The validation does not need the broadphase: destroyed shapes fail `b3Shape_IsValid` (checked before any other call on the id), moved bodies and replaced data blocks change the fingerprint, and every other mutation is covered by the mutation contract (Section 9.6) through `staticRevision`. Fingerprint values are compared only for equality and never feed simulation data, so pointer bits in them do not affect determinism. A cursor whose `state[0]` no longer matches `R.ticket`, because another region started in between, simply starts its region again; Geometry never interleaves regions this way (Section 9.6).
 
-- **Mesh** (`b3_meshShape`, and compound mesh children with the child transform). `mesh = b3Shape_GetMesh(id)`, `data = mesh.data`, `nodes = b3GetMeshNodes(data)`, `verts = b3GetMeshVertices(data)`, `tris = b3GetMeshTriangles(data)`. The query box in mesh space is `shapeBox` divided component-wise by `mesh.scale`, with min and max swapped on negative components. A mesh whose `data->treeHeight >= B3V_BRIDGE_BVH_STACK` is skipped and counted as dropped. Traversal uses `bridge->bvhStack`, filled fresh on every call:
+**Forward progress.** Each successful `Spend` either pops a stack entry or advances a cell, face, child or triangle position, and positions never move backwards within a region. The one exception: when `Emit` stops on `capacity`, the triangle's unit is charged again on the next call, which is at most one unit per slice. A full frame budget leaves at least 63 units after setup (Section 9.6), so every region completes.
+
+Each candidate triangle costs one unit: `Spend(1)` first, then `Emit` when it overlaps the box. Per shape type:
+
+- **Mesh** (`b3_meshShape`, and compound mesh children with the child transform). `mesh = b3Shape_GetMesh(id)`, `data = mesh.data`, `nodes = b3GetMeshNodes(data)`, `verts = b3GetMeshVertices(data)`, `tris = b3GetMeshTriangles(data)`. The query box in mesh space is `shapeBox` divided component-wise by `mesh.scale`, with min and max swapped on negative components. A mesh with `data->treeHeight >= B3V_BRIDGE_BVH_STACK` is skipped and counted in `droppedShapes`; a depth-first stack that pushes two children per internal node never holds more than `treeHeight + 1` entries. The traversal stack is the saved `R.meshBvhStack`, so a resume pops exactly where the previous slice stopped:
 
   ```
-  push 0 (root)
-  while stack not empty:
-      i = top; Spend(1) or STOP with resumeNode = i, leafTriangle = 0; pop
-      if nodes[i] AABB does not overlap the mesh box: continue
-      if nodes[i].data.asLeaf.type == 3:                       // leaf
-          if i < resumeNode: continue                         // finished in an earlier slice
-          k0 = (i == resumeNode) ? leafTriangle : 0
-          for k in k0 .. triangleCount - 1:
-              t = tris[nodes[i].triangleOffset + k]
-              Spend(1) or STOP with resumeNode = i, leafTriangle = k
+  if R.meshBvhTop == -1: R.meshBvhStack[0] = 0 (root); R.meshBvhTop = 1; R.leafNode = -1
+  loop:
+      if R.leafNode >= 0:                                       // leaf in progress
+          for k from R.leafTriOffset to nodes[R.leafNode].triangleCount - 1:
+              R.leafTriOffset = k
+              t = tris[nodes[R.leafNode].triangleOffset + k]
+              Spend(1) or STOP
               scaled vertices verts[t.index1..3] * mesh.scale (swap b and c when scale.x * scale.y * scale.z < 0)
-              if the triangle AABB overlaps the mesh box: Emit or STOP with resumeNode = i, leafTriangle = k
-      else:                                                   // internal: left = i + 1, right = i + childOffset
-          push right
-          if right > resumeNode: push left                    // left subtree lies entirely before resumeNode otherwise
+              if the triangle AABB overlaps the mesh box: Emit or STOP
+          R.leafNode = -1; R.leafTriOffset = 0
+      if R.meshBvhTop == 0: return FINISHED                     // mesh done
+      i = R.meshBvhStack[R.meshBvhTop - 1]
+      Spend(1) or STOP                                           // stack unchanged on stop
+      R.meshBvhTop--; stats.bvhNodesPopped++
+      if nodes[i] AABB does not overlap the mesh box: continue
+      if nodes[i].data.asLeaf.type == 3: R.leafNode = i; R.leafTriOffset = 0; continue
+      push i + nodes[i].data.asNode.childOffset (right), then push i + 1 (left, popped first)
   ```
 
-  The node array is in pre-order (left child at `i + 1`, right child at `i + childOffset`), so nodes are popped in increasing index order. Every leaf below `resumeNode` was finished or culled in an earlier slice. A resumed traversal therefore re-pops only the `O(treeHeight)` ancestors on the path to `resumeNode` and never re-examines a finished leaf or triangle. The leaf order equals a single uninterrupted traversal, so slicing does not change the output order.
+  No node is ever popped twice in a region and no finished subtree is revisited. The leaf order equals a single uninterrupted traversal (left child first), so slicing does not change the output order.
 
-- **Height field** (`b3_heightShape`): `hf = b3Shape_GetHeightField(id)`. The clipped cell range matches `b3QueryHeightField` (`minRow = floor(box.lower.z / scale.z)`, etc., clipped to `[0, rowCount - 2]` and `[0, columnCount - 2]`). Iteration is row-major (row outer, column inner) from `(minRow + rowOffset, minCol + columnOffset)`, and each examined cell costs `Spend(1)`. Holes (`b3GetHeightFieldMaterialIndices(hf)[cell] == B3_HEIGHT_FIELD_HOLE`) and cells whose corner box misses the query box emit nothing. Corners are decoded with the public accessor: `height = hf->minHeight + hf->heightScale * b3GetHeightFieldCompressedHeights(hf)[index]` and `corner = hf->scale * (column, height, row)`, using the same corner order and the same winding by `hf->clockwise` as `b3QueryHeightField`. The two triangles of a cell are emitted in order, and `cellTriangle` records a stop between them.
-- **Hull** (`b3_hullShape`, and compound hull children with the child transform): faces in index order from `faceIndex`, `Spend(1)` per face examined; fan triangles (see `TriangulateHull` below) from `fanTriangle`; a face is emitted only when its triangle box overlaps the box.
-- **Compound** (`b3_compoundShape`): `compound = b3Shape_GetCompound(id)`. Children `0 .. capsuleCount + hullCount + meshCount + sphereCount - 1` are visited in index order through `b3GetCompoundChild` from `childIndex`, at `Spend(1)` per child examined. Capsule and sphere children are skipped (they become colliders, Section 13.3). Hull and mesh children are culled by their bounds (`hull->aabb` or `mesh.data->bounds` scaled, transformed by `child.transform`) against the box; otherwise they use the hull or mesh rules above with `state[1]` as the sub-cursor. Their triangles go through `child.transform`.
+- **Height field** (`b3_heightShape`): `hf = b3Shape_GetHeightField(id)`. The clipped cell range matches `b3QueryHeightField` (`minRow = floor(box.lower.z / scale.z)`, etc., clipped to `[0, rowCount - 2]` and `[0, columnCount - 2]`). Iteration is row-major (row outer, column inner) from `(minRow + R.rowOffset, minCol + R.columnOffset)`, and each examined cell costs `Spend(1)`. Holes (`b3GetHeightFieldMaterialIndices(hf)[cell] == B3_HEIGHT_FIELD_HOLE`) and cells whose corner box misses the query box emit nothing. Corners are decoded with the public accessor: `height = hf->minHeight + hf->heightScale * b3GetHeightFieldCompressedHeights(hf)[index]` and `corner = hf->scale * (column, height, row)`, using the same corner order and the same winding by `hf->clockwise` as `b3QueryHeightField`. The two triangles of a cell are emitted in order, and `R.cellTriangle` records a stop between them.
+- **Hull** (`b3_hullShape`, and compound hull children with the child transform): faces in index order from `R.faceIndex`, `Spend(1)` per face examined; fan triangles (see `TriangulateHull` below) from `R.fanTriangle`; a face is emitted only when its triangle box overlaps the box.
+- **Compound** (`b3_compoundShape`): `compound = b3Shape_GetCompound(id)`. Children `0 .. capsuleCount + hullCount + meshCount + sphereCount - 1` are visited in index order through `b3GetCompoundChild` from `R.compoundChildIdx`:
+  - With `R.compoundSubcursor == 0`, examining the child costs `Spend(1)`. Capsule and sphere children are skipped (they become colliders, Section 13.3). Hull and mesh children whose bounds (`hull->aabb`, or `mesh.data->bounds` scaled, transformed by `child.transform`) miss the box are skipped.
+  - Any other child sets `R.compoundSubcursor = 1` and runs the hull or mesh rule above with the shared sub-cursor fields (`R.meshBvhStack`, `R.faceIndex`, ...). Its triangles go through `child.transform`.
+  - When the child finishes: `R.compoundSubcursor = 0`, `R.compoundChildIdx++` and `ResetSubcursor()` for the sub-cursor fields only.
 - **Sphere and capsule** shapes are skipped (they become colliders, Section 13.3); other types are skipped.
 
 `TriangulateHull` reads the hull through its public layout: verify `hull->version == B3_HULL_VERSION`; points `(const b3Vec3*)((const uint8_t*)hull + hull->pointOffset)`, half-edges `(const b3HullHalfEdge*)((const uint8_t*)hull + hull->edgeOffset)`, faces `(const b3HullFace*)((const uint8_t*)hull + hull->faceOffset)`, planes `(const b3Plane*)((const uint8_t*)hull + hull->planeOffset)`. For each face, fan from the origin of `face.edge` along `next`; if the fan triangle normal disagrees with the face plane normal, swap `b` and `c`. Faces are emitted only when the face triangle box overlaps `shapeBox`.
@@ -3593,10 +3677,13 @@ At 112 bytes per particle, 10 MiB would hold about 92,000 particles.
 
 | Array | Formula | Bytes |
 |---|---|---|
-| bridge shape scratch | `4096 * sizeof(b3ShapeId)` = `4096 * 8` | 32,768 |
-| bridge BVH traversal stack | `256 * 4` | 1,024 |
+| bridge shape scratch (collider and wind queries) | `4096 * sizeof(b3ShapeId)` = `4096 * 8` | 32,768 |
+| bridge region shape list `regionShapes` | `4096 * 8` | 32,768 |
+| bridge region resume state `b3vBridgeRegion` (BVH stack of 64 entries included) | `sizeof` | 336 |
 | system collider scratch | `1024 * 80` | 81,920 |
-| **Total** | | **115,712 (0.11 MiB)** |
+| **Total** | | **147,792 (0.14 MiB)** |
+
+`b3vComputeBridgeMemory` returns `2 * shapeScratchCapacity * 8 + 336` plus `sizeof(b3vBridge)`.
 
 The collider scratch exists only when a bridge exists (`worldId` non-null) and Geometry is enabled (Section 14.1); otherwise `b3vComputeSystemMemory` reports 0 for it.
 
@@ -3608,8 +3695,8 @@ The collider scratch exists only when a bridge exists (`worldId` non-null) and G
 | Turbulence | 10,552,328 | 10.06 | 15 |
 | Thermal | 4,759,564 | 4.54 | 5 |
 | Physics | 1,266,184 | 1.21 | 10 |
-| System + bridge | 115,712 | 0.11 | n/a |
-| **Total** | **41,747,992** | **39.81** | **< 100** |
+| System + bridge | 147,792 | 0.14 | n/a |
+| **Total** | **41,780,072** | **39.84** | **< 100** |
 
 The default configuration uses 40% of the 100 MiB ceiling. Every limit is checked in `b3vSystem_Create` against `b3vComputeSystemMemory` before any allocation happens.
 
@@ -3661,6 +3748,8 @@ B3V_STATIC_ASSERT( sizeof( b3vFrameRegion ) == 16, "b3vFrameRegion must be 16 by
 typedef struct b3vActiveRegion
 {
 	b3vTriangleCursor cursor;
+	/// cursor.sourceRevision after the last accepted slice.
+	uint64_t revision;
 	int32_t slot;
 	int32_t blockX;
 	int32_t blockY;
@@ -3669,7 +3758,7 @@ typedef struct b3vActiveRegion
 	int32_t active;
 } b3vActiveRegion;
 
-B3V_STATIC_ASSERT( sizeof( b3vActiveRegion ) == 80, "b3vActiveRegion must be 80 bytes" );
+B3V_STATIC_ASSERT( sizeof( b3vActiveRegion ) == 88, "b3vActiveRegion must be 88 bytes" );
 
 // Memory. Allocations are B3V_ALIGNMENT aligned and tracked by b3vGetByteCount.
 void* b3vAlloc( size_t size );
@@ -3848,7 +3937,7 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | G4 | BlockMapping | `b3vFloorDiv` / `b3vFloorMod` for negatives (`-1 -> -1, 6`; `-7 -> -1, 0`; `-8 -> -2, 6`); random grid points: `7B + l` reproduces `v`, `l` in `[0,6]`; trilinear corners in `[0,7]` |
 | G5 | PlaneBuild | plane `y = 10.25` from `TestPlaneProvider`; full build; `SampleSdf` at `y` offsets in `[-0.9, 0.9]` within `0.01` m of the true distance; `+1.0` m far above; occlusion bit set for points at or below the plane within band, clear 1 m above; allocated block count equals the number of blocks the band touches |
 | G6 | HaloConsistency | after G5, every allocated block's halo samples equal neighbor interior samples or 0 when the neighbor is unallocated; occlusion halo likewise |
-| G7 | FrameSpreading | (a) `maxRegionsPerFrame = 100`: after one step `regionsProcessed <= 100`; frames to completion equal `ceil(queued / 100)`. (b) Triangle budget: `TestManyTriangleProvider` with 1000 triangles in one region and `maxTrianglesPerFrame = 300`: every step has `trianglesProcessed <= 300` and every provider call has `capacity <= 300`, including the first region of each frame; the region completes in 4 slices (`continuedSlices` grows by 3) with `truncatedRegions == 0`; the block keeps its previous state until the slice with `done`; the committed codes are bit-identical to a reference build with `maxTrianglesPerFrame = 4000`. (c) Work budget: `maxGatherWorkPerFrame = 120`, `maxTrianglesPerFrame = 4000`: every step has `gatherWork <= 120` and every call has `workSpent <= workBudget`; the build still completes with codes identical to the reference; a frame whose remaining work is 0 issues no call, and a stalled call leaves the region queued. (d) Same-count edit: after the first slice, the provider moves every triangle by `0.25 m` along `+y` and bumps its revision (same triangle count): `regionRestarts == 1`, the restart slice is `FIRST_SLICE`, and the final codes equal a reference build of the moved set, with no codes from the old set. (e) A scroll that moves the active block out of the window drops the region without a crash, leaked block or stale commit. (f) `maxTrianglesPerRegion = 500`: `truncatedRegions == 1` and exactly the first 500 triangles are rasterized |
+| G7 | FrameSpreading | (a) `maxRegionsPerFrame = 100`: after one step `regionsProcessed <= 100`; frames to completion equal `ceil(queued / 100)`. (b) Triangle budget: `TestManyTriangleProvider` with 1000 triangles in one region and `maxTrianglesPerFrame = 300`: every step has `trianglesProcessed <= 300` and every provider call has `capacity <= 300`, including the first region of each frame; the region completes in 4 slices (`continuedSlices` grows by 3) with `truncatedRegions == 0`; the block keeps its previous state until the slice with `done`; the committed codes are bit-identical to a reference build with `maxTrianglesPerFrame = 4000`. (c) Work budget: `maxGatherWorkPerFrame = 120`, `maxTrianglesPerFrame = 4000`: every step has `gatherWork <= 120` and every call has `workSpent <= workBudget`; the build still completes with codes identical to the reference; a frame whose remaining work is 0 issues no call, and a stalled call leaves the region queued. (d) Same-count edit: after the first slice, the provider moves every triangle by `0.25 m` along `+y` and bumps its revision (same triangle count): `regionRestarts == 1`, the restart slice is `FIRST_SLICE`, and the final codes equal a reference build of the moved set, with no codes from the old set. (e) A scroll that moves the active block out of the window drops the region without a crash, leaked block or stale commit. (f) `maxTrianglesPerRegion = 500`: `truncatedRegions == 1` and exactly the first 500 triangles are rasterized. (g) Near-limit same-count restart: `maxTrianglesPerRegion = 500`, `maxTrianglesPerFrame = 499`, a 600-triangle region: the first slice stages 499 (`emitted = 499`, not done); the provider then bumps its revision with the same count; the next slice is detected as a restart before the cap, so it stages up to 499 triangles of the new set (not 1), `truncatedRegions` stays 0 on that slice, the region is not marked done by it, and the region later truncates exactly once at 500 triangles of the new set, with codes equal to a reference build of those 500 |
 | G8 | SubdivisionEquivalence | one large diagonal triangle rasterized with `maxSubdivDepth = 0` and `6`: every code differs by at most 1; fewer `samplesEvaluated` with subdivision |
 | G9 | ManualBuild | `autoBuild = false`: no blocks after 10 steps; `RequestBuild(box)` builds only blocks overlapping the box (plus band) |
 | G10 | Scrolling | move focus 20 m along +X: blocks leaving the window are freed (`allocatedBlocks` drops, free list consistent), new cells build, `SampleSdf` correct in the new window |
@@ -3933,7 +4022,7 @@ Uses the Box3D public API to build worlds.
 | I6 | ApplyWind | light dynamic box in 8 m/s wind with `applyWindToBodies`: velocity grows along the wind after 60 frames |
 | I7 | ModuleFlags | every one of the 16 `moduleFlags` combinations with a world containing a dynamic sphere: create, 30 `b3vSystem_Step` calls and one `b3vSystem_Draw` complete without crash, and disabled modules' accessors return `NULL`; turbulence disabled: physics and thermal run without wind and `SampleWind` is zero; geometry disabled: no collider scratch is allocated (create byte delta equals `b3vComputeSystemMemory`), turbulence has no solid cells, physics particles fall through the ground with zero terrain and collider contacts, and `SampleDistance` returns `+2 * voxelSize`; `b3vSystem_Step( NULL, ... )` and `b3vSystem_Draw( NULL, ... )` return without effect |
 | I8 | MemoryLimits | a definition exceeding a limit makes `b3vSystem_Create` return NULL with no allocation left behind |
-| I9 | BridgeResume | static mesh (`b3CreateBoxMesh` subdivided to about 2000 triangles), height field (`b3CreateGrid` 40 x 40), hull box and a compound with a mesh child and a hull child, all overlapping one query box: gathering with `capacity = 37` per call (and separately with `workBudget = 50` per call) concatenates to exactly the single-call output (same triangles, same order, no duplicates or gaps) and ends with `done`; for the mesh, the BVH nodes popped over all slices are at most the single traversal count plus `slices * (treeHeight + 1)`; changing one body transform between slices (same shape set and count) changes `sourceRevision` and the next call restarts from the first triangle; `b3vBridge_NotifyStaticChanged` alone also changes the revision; a call with `workBudget` below the setup cost writes nothing, reports `workSpent == 0` and leaves the cursor unchanged |
+| I9 | BridgeResume | static mesh (`b3CreateBoxMesh` subdivided to about 2000 triangles), height field (`b3CreateGrid` 40 x 40), hull box and a compound with a mesh child and a hull child, all overlapping one query box. (a) Gathering with `capacity = 37` per call, and separately with a small `workBudget = setup + 9` per call, concatenates to exactly the single-call output (same triangles, same order, no duplicates or gaps) and ends with `done`. (b) Broadphase once: `regionStarts` grows by exactly 1 for the whole multi-slice region, and `regionResumes` equals the slice count minus 1. (c) Multi-slice BVH resume: with the small work budget, `bvhNodesPopped` summed over all slices equals the count of a single uninterrupted traversal exactly (zero re-traversal), `meshBvhTop` never exceeds `treeHeight + 1`, and every call that is not stalled advances the written count or the saved position. (d) Changing one body transform between slices (same shape set and count) restarts the region: `regionRestarts` grows by 1, `regionStarts` by 1, `sourceRevision` changes, and the next output starts from the first triangle. (e) Same-size compound mutation: between slices, the test mirrors the hull points of the compound's hull child in place through the data pointer it created (same pointer, byteCount, bounds and child counts, so the fingerprint is unchanged) and calls `b3vBridge_NotifyStaticChanged`: the next call restarts, and the completed output equals a fresh single-call gather of the mutated compound. (f) Destroying a shape of the region between slices restarts the region through `b3Shape_IsValid` without touching the destroyed id. (g) A call with `workBudget` below its setup cost writes nothing, reports `workSpent == 0`, increments `stalledCalls` and leaves the cursor unchanged |
 
 ### 18.6 Precision builds
 
