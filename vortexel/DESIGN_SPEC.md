@@ -2650,8 +2650,8 @@ A region is one block cell (`7^3` interior grid points). `enqueue(s)` appends `s
 The triangle provider calls into Box3D, so the gather is serial on the thread calling `b3vGeometry_Step`. Two budgets bound every frame, with no exception for the first region: at most `maxTrianglesPerFrame` staged triangles and at most `maxGatherWorkPerFrame` resumable provider work units (excluding the one-time atomic broadphase/sort/start-fingerprint exemption documented below). A region is gathered through a resumable `b3vTriangleCursor` (Section 7.2). When a budget runs out before the provider reports `done`, the region becomes the **active region**. Its cursor and `activeRegionScratch` are kept across frames, and it is committed only once `cursor.done == true`.
 
 **Work units.** A provider charges one unit for each of the following:
-- the setup of a call (1 flat unit on region start; 1 unit plus `shapeCount` on resume);
-- each cached source shape validated on resume (the one-time atomic broadphase, sort, and initial fingerprint on region start are charged as 1 flat unit and explicitly exempt from the work-unit bound because upstream `box3d/src/` is untouched);
+- the base call setup (1 flat unit; on region start this flat unit also covers the exempt atomic broadphase, sort, and initial fingerprint because upstream `box3d/src/` is untouched);
+- each cached source shape validated on resume (so total resume validation setup is `1 + shapeCount`);
 - each BVH node popped;
 - each height-field cell, hull face or compound child examined;
 - each candidate triangle examined, written or not.
