@@ -891,18 +891,18 @@ static void ApplyTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex
 	{
 		b3vParticle* particle = physics->particles + i;
 
-		// A woken particle integrates again, so the next substep resolves its terrain contact.
-		if ( b3Length( physics->deltaV[i] ) > physics->def.wakeImpulseThreshold ||
-			 b3Length( physics->deltaX[i] ) > B3V_PHYSICS_WAKE_CORRECTION )
-		{
-			WakeParticle( particle );
-			particle->restTime = b3vMinFloat( particle->restTime, 0.0f );
-		}
-
-		// Smaller pushes are absorbed whole, because a resting particle has no terrain contact to undo them.
+		// Only resting particles react here. Awake particles keep their rest time and settle while pushed.
 		if ( ( particle->flags & B3V_PARTICLE_RESTING ) != 0 )
 		{
-			continue;
+			// Smaller pushes are absorbed whole, because a resting particle has no terrain contact to undo them.
+			if ( !( b3Length( physics->deltaV[i] ) > physics->def.wakeImpulseThreshold ||
+					b3Length( physics->deltaX[i] ) > B3V_PHYSICS_WAKE_CORRECTION ) )
+			{
+				continue;
+			}
+
+			// A woken particle integrates again, so the next substep resolves its terrain contact.
+			WakeParticle( particle );
 		}
 
 		particle->linearVelocity = b3Add( particle->linearVelocity, physics->deltaV[i] );
