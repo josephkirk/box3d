@@ -562,9 +562,8 @@ static bool IsOccludedPosition( const b3vTurbulence* t, b3Vec3 p )
 	return t->def.geometry != NULL && b3vGeometry_IsOccludedAt( t->def.geometry, p );
 }
 
-// Fallback wind of Section 10.8. A non-NULL presentBounds selects the inflow of the grid domain boundary,
-// which leaves out the emitters that the grid already carries.
-static b3Vec3 FallbackWind( const b3vTurbulence* t, b3Vec3 p, const b3AABB* presentBounds )
+// Fallback wind of Section 10.8: attenuated atmosphere under the occlusion masks, plus emitters.
+static b3Vec3 FallbackWind( const b3vTurbulence* t, b3Vec3 p )
 {
 	bool occluded = IsOccludedPosition( t, p );
 
@@ -579,8 +578,20 @@ static b3Vec3 FallbackWind( const b3vTurbulence* t, b3Vec3 p, const b3AABB* pres
 	}
 
 	float calm = 1.0f;
-	b3Vec3 emitters = b3vEmitterRegistry_Evaluate( t->registry, p, t->time, t->def.fallbackRangeScale, 0u, presentBounds,
-												   occluded, &calm );
+	b3Vec3 emitters =
+		b3vEmitterRegistry_Evaluate( t->registry, p, t->time, t->def.fallbackRangeScale, 0u, NULL, occluded, &calm );
+	return b3MulAdd( emitters, calm, atmosphere );
+}
+
+// Inflow of the grid domain boundary (Section 10.11): unattenuated atmosphere under the indoor weight and the
+// calm zones. The emitters that the grid already carries are left out.
+static b3Vec3 BoundaryWind( const b3vTurbulence* t, b3Vec3 p, const b3AABB* gridBounds )
+{
+	b3Vec3 atmosphere = b3MulSV( 1.0f - IndoorWeight( t, p ), t->def.globalWind );
+
+	float calm = 1.0f;
+	b3Vec3 emitters = b3vEmitterRegistry_Evaluate( t->registry, p, t->time, t->def.fallbackRangeScale, 0u, gridBounds,
+												   IsOccludedPosition( t, p ), &calm );
 	return b3MulAdd( emitters, calm, atmosphere );
 }
 
@@ -647,7 +658,7 @@ static void InitializeFaceTask( int32_t startIndex, int32_t endIndex, int32_t wo
 		int32_t index[3];
 		FaceCoords( t, axis, f, index );
 		b3Vec3 p = GridToLocal( t, FaceGridPosition( axis, index ) );
-		t->faces[axis][f] = Component( FallbackWind( t, p, NULL ), axis );
+		t->faces[axis][f] = Component( FallbackWind( t, p ), axis );
 	}
 }
 
@@ -679,7 +690,7 @@ static void ShiftFaceTask( int32_t startIndex, int32_t endIndex, int32_t workerI
 		else
 		{
 			b3Vec3 p = GridToLocal( t, FaceGridPosition( axis, index ) );
-			t->scratch[axis][f] = Component( FallbackWind( t, p, NULL ), axis );
+			t->scratch[axis][f] = Component( FallbackWind( t, p ), axis );
 		}
 	}
 }
@@ -794,9 +805,13 @@ static void MaskCell( b3vTurbulence* t, int32_t cell )
 		int32_t colliderCount = 0;
 		const b3vDynamicCollider* colliders = b3vGeometry_GetColliders( geometry, &colliderCount );
 
-		for ( int32_t i = 0; i < b3vMinInt( total, B3V_CELL_COLLIDER_CANDIDATES ); ++i )
+		// The buffer holds only the lowest indices. When it overflows, every collider is scanned in the same order.
+		bool overflow = total > B3V_CELL_COLLIDER_CANDIDATES;
+		int32_t scanCount = overflow ? colliderCount : total;
+
+		for ( int32_t i = 0; i < scanCount; ++i )
 		{
-			const b3vDynamicCollider* collider = colliders + candidates[i];
+			const b3vDynamicCollider* collider = colliders + ( overflow ? i : candidates[i] );
 			if ( ( collider->flags & B3V_COLLIDER_OCCLUDES_WIND ) == 0u )
 			{
 				continue;
@@ -949,7 +964,7 @@ static float SampleFaceComponent( const b3vTurbulence* t, int32_t axis, b3Vec3 g
 	{
 		return value;
 	}
-	return Component( FallbackWind( t, GridToLocal( t, g ), NULL ), axis );
+	return Component( FallbackWind( t, GridToLocal( t, g ) ), axis );
 }
 
 static b3Vec3 SampleMac( const b3vTurbulence* t, b3Vec3 g )
@@ -964,7 +979,7 @@ static b3Vec3 SampleMac( const b3vTurbulence* t, b3Vec3 g )
 	// The fallback is shared by every component that leaves its lattice.
 	if ( inside[0] == false || inside[1] == false || inside[2] == false )
 	{
-		b3Vec3 fallback = FallbackWind( t, GridToLocal( t, g ), NULL );
+		b3Vec3 fallback = FallbackWind( t, GridToLocal( t, g ) );
 		for ( int32_t a = 0; a < 3; ++a )
 		{
 			if ( inside[a] == false )
@@ -1159,7 +1174,7 @@ static void BoundaryTask( int32_t startIndex, int32_t endIndex, int32_t workerIn
 		else if ( lo < 0 || hi < 0 )
 		{
 			b3Vec3 p = GridToLocal( t, FaceGridPosition( axis, index ) );
-			t->faces[axis][f] = Component( FallbackWind( t, p, &bounds ), axis );
+			t->faces[axis][f] = Component( BoundaryWind( t, p, &bounds ), axis );
 		}
 	}
 }
@@ -1567,7 +1582,22 @@ static int32_t FindCell( const b3vTurbulence* t, b3Vec3 p )
 	return CellIndex( t, index[0], index[1], index[2] );
 }
 
-// Trilinear sample of the cell-centered velocity at grid coordinates inside the grid.
+// true when the grid coordinates lie within [0, count] on every axis. NaN lies outside.
+static bool IsInsideGrid( const b3vTurbulence* t, b3Vec3 g )
+{
+	for ( int32_t i = 0; i < 3; ++i )
+	{
+		float x = Component( g, i );
+		if ( !( x >= 0.0f && x <= (float)t->cells[i] ) )
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// Trilinear sample of the cell-centered velocity at grid coordinates inside the grid. The clamp covers only
+// the outer half cell, between the grid face and the first cell center.
 static b3Vec3 SampleCellVelocity( const b3vTurbulence* t, b3Vec3 g )
 {
 	int32_t base[3];
@@ -1596,13 +1626,19 @@ static b3Vec3 SampleCellVelocity( const b3vTurbulence* t, b3Vec3 g )
 b3Vec3 b3vTurbulence_SampleWind( const b3vTurbulence* turbulence, b3Vec3 localPosition )
 {
 	const b3vTurbulence* t = turbulence;
-	b3Vec3 fallback = FallbackWind( t, localPosition, NULL );
+	b3Vec3 fallback = FallbackWind( t, localPosition );
 	if ( HasGridData( t ) == false )
 	{
 		return fallback;
 	}
 
+	// Section 10.13: a position outside the grid takes the fallback wind and never reads the grid.
 	b3Vec3 g = LocalToGrid( t, localPosition );
+	if ( IsInsideGrid( t, g ) == false )
+	{
+		return fallback;
+	}
+
 	float depth = FLT_MAX;
 	for ( int32_t i = 0; i < 3; ++i )
 	{
@@ -1634,7 +1670,7 @@ void b3vTurbulence_SampleWindBatch( const b3vTurbulence* turbulence, const b3Vec
 
 b3Vec3 b3vTurbulence_SampleFallbackWind( const b3vTurbulence* turbulence, b3Vec3 localPosition )
 {
-	return FallbackWind( turbulence, localPosition, NULL );
+	return FallbackWind( turbulence, localPosition );
 }
 
 float b3vTurbulence_SampleInjectionWeight( const b3vTurbulence* turbulence, b3Vec3 localPosition )
