@@ -2746,11 +2746,13 @@ while stack not empty:
     if box does not overlap window: continue                        // cull
     sample range per axis: s0 = max(0, ceil(box.lo / h) - lo), s1 = min(6, floor(box.hi / h) - lo)
     count = product of (s1 - s0 + 1) over axes (0 if any empty)
-    if count > subdivSampleThreshold and depth(ref) < maxSubdivDepth:
+    if count > subdivSampleThreshold and depth(ref) < maxSubdivDepth and maxExtent(AABB(tri)) > 2h:
         push children in code order 3, 2, 1, 0 (so 0 pops first)
         continue
     RasterizeLeaf(tri, sample range)
 ```
+
+Triangles whose unexpanded axis-aligned extent is already `<= 2h` cannot shrink their `2h`-expanded sample box meaningfully by midpoint subdivision, so they stop cleanly without expanding into max-depth leaves.
 
 `RasterizeLeaf` for every sample `(lx, ly, lz)` in range, `p = (lo + l) * h`:
 
@@ -3047,7 +3049,7 @@ Each pass is a separate `b3vRunParallelFor` call. `velocity` serves only as scra
 Parallel over faces, each task writes only its own face:
 
 - Solid faces: `u[f] = solidFaceVel(f)` (Neumann: the normal velocity of the solid; zero for terrain).
-- Domain boundary faces whose inside cell is not solid: `u[f] = fallbackWind(face position).a` (atmospheric inflow and outflow), excluding emitters already present in the grid, so wind enters the cropped domain without seams. The pressure solve treats the outside as `p = 0` (Dirichlet), so these faces are still corrected by the gradient subtract.
+- Domain boundary faces whose inside cell is not solid: `u[f] = atmosphericWind(face position).a` (global wind modulated by indoor weight and calm zones, excluding emitters already present in the grid and without `fallbackAttenuation`), so open-air inflow matches interior global wind without seams (`fallbackAttenuation` applies only to `fallbackWind` in Section 10.13). The pressure solve treats the outside as `p = 0` (Dirichlet), so these faces are still corrected by the gradient subtract.
 
 ### 10.12 Pressure projection (Red-Black Gauss-Seidel on MAC faces)
 
@@ -3314,6 +3316,7 @@ build the particle point hash (cell size = 2 * max over shapes of inRadius * max
 gather (parallel per i, skip NO_PARTICLE_COLLISION):
     dv = 0; dx = 0
     for each j != i in the 27 neighbor buckets (unique bucket list), ascending j:
+        if (i is RESTING) and (j is RESTING): continue               // resting piles do not creep into terrain
         R = ri + rj with ri = inRadius_i * scale_i
         d = xi - xj; dist = |d|; if dist >= R: continue
         n = dist > 1e-6 ? d / dist : (i < j ? up : -up)
@@ -3321,7 +3324,8 @@ gather (parallel per i, skip NO_PARTICLE_COLLISION):
         if vn < 0: dv += -(1 + particleRestitution) * 0.5 * vn * n      // equal unit masses
         dx += 0.5 * (R - dist) * particlePushFactor * n
     deltaV[i] = dv; deltaX[i] = dx
-apply (parallel): v += deltaV; x += deltaX; if |deltaV| > wakeImpulseThreshold: clear RESTING
+apply (parallel): v += deltaV; x += deltaX
+    if |deltaV| > wakeImpulseThreshold or |deltaX| > 1e-4: clear RESTING; restTime = 0
 ```
 
 Jacobi accumulation writes only particle `i`, so the result is identical for any thread partition. Momentum is conserved pairwise because both particles see the same symmetric pair terms.
@@ -3938,7 +3942,7 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | G2 | TriRefDecode | depth-1 children vertices equal exact midpoints; sum of areas of all `4^d` leaves for `d = 3` equals parent area within `1e-5` relative; every leaf normal is parallel to the parent normal (same winding) |
 | G3 | SdfCodec | `encode(0) = 128`, `encode(-2) = 1`, `encode(2) = 255`, `encode(10) = 255`, `encode(NaN) = 0`, `decode(0) = 2`; round trip error `<= 0.5 / 63.5` on 1000 values |
 | G4 | BlockMapping | `b3vFloorDiv` / `b3vFloorMod` for negatives (`-1 -> -1, 6`; `-7 -> -1, 0`; `-8 -> -2, 6`); random grid points: `7B + l` reproduces `v`, `l` in `[0,6]`; trilinear corners in `[0,7]` |
-| G5 | PlaneBuild | plane `y = 10.25` from `TestPlaneProvider`; full build; `SampleSdf` at `y` offsets in `[-0.9, 0.9]` within `0.01` m of the true distance; `+1.0` m far above; occlusion bit set for points at or below the plane within band, clear 1 m above; allocated block count equals the number of blocks the band touches |
+| G5 | PlaneBuild | plane `y = 10.25` from `TestPlaneProvider`; full build; `SampleSdf` at `y` offsets in `[-0.75, 0.75]` (narrow-band trilinear interior `+/-(band - 0.5h)`) within `0.01` m of the true distance, and exact band-edge trilinear blend at `+/-0.9` m; `+1.0` m far above; occlusion bit set for points at or below the plane within band, clear 1 m above; allocated block count equals the number of blocks the band touches |
 | G6 | HaloConsistency | after G5, every allocated block's halo samples equal neighbor interior samples or 0 when the neighbor is unallocated; occlusion halo likewise |
 | G7 | FrameSpreading | (a) `maxRegionsPerFrame = 100`: after one step `regionsProcessed <= 100`; frames to completion equal `ceil(queued / 100)`. (b) Triangle budget: `TestManyTriangleProvider` with 1000 triangles in one region and `maxTrianglesPerFrame = 300`: every step has `trianglesProcessed <= 300` and every provider call has `capacity <= 300`, including the first region of each frame; the region completes in 4 slices (`continuedSlices` grows by 3) with `truncatedRegions == 0`; the block keeps its previous state until the slice with `done`; the committed codes are bit-identical to a reference build with `maxTrianglesPerFrame = 4000`. (c) Work budget: `maxGatherWorkPerFrame = 120`, `maxTrianglesPerFrame = 4000`: every step has `gatherWork <= 120` and every call has `workSpent <= workBudget`; the build still completes with codes identical to the reference; a frame whose remaining work is 0 issues no call, and a stalled call leaves the region queued. (d) Same-count edit: after the first slice, the provider moves every triangle by `0.25 m` along `+y` and bumps its revision (same triangle count): `regionRestarts == 1`, the restart slice is `FIRST_SLICE`, and the final codes equal a reference build of the moved set, with no codes from the old set. (e) A scroll that moves the active block out of the window drops the region without a crash, leaked block or stale commit. (f) `maxTrianglesPerRegion = 500`: `truncatedRegions == 1` and exactly the first 500 triangles are rasterized. (g) Near-limit same-count restart: `maxTrianglesPerRegion = 500`, `maxTrianglesPerFrame = 499`, a 600-triangle region: the first slice stages 499 (`emitted = 499`, not done); the provider then bumps its revision with the same count; the next slice is detected as a restart before the cap, so it stages up to 499 triangles of the new set (not 1), `truncatedRegions` stays 0 on that slice, the region is not marked done by it, and the region later truncates exactly once at 500 triangles of the new set, with codes equal to a reference build of those 500 |
 | G8 | SubdivisionEquivalence | one large diagonal triangle rasterized with `maxSubdivDepth = 0` and `6`: every code differs by at most 1; fewer `samplesEvaluated` with subdivision |
