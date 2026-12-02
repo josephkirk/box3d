@@ -9,6 +9,12 @@
 #define B3V_UNUSED( x ) ( (void)( x ) )
 #define B3V_ARRAY_COUNT( a ) ( (int32_t)( sizeof( a ) / sizeof( ( a )[0] ) ) )
 
+/// Largest request b3vAlloc accepts. Aligned, and small enough that rounding cannot overflow int64_t.
+#define B3V_MAX_ALLOC_BYTES ( ( INT64_MAX / 2 ) & ~(int64_t)( B3V_ALIGNMENT - 1 ) )
+
+/// Spatial hashes with at most this many cells per item deduplicate buckets on the stack.
+#define B3V_HASH_STACK_CELLS 256
+
 typedef struct b3vBlockMeta
 {
 	int32_t blockX;
@@ -19,6 +25,11 @@ typedef struct b3vBlockMeta
 } b3vBlockMeta;
 
 B3V_STATIC_ASSERT( sizeof( b3vBlockMeta ) == 16, "b3vBlockMeta must be 16 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vBlockMeta, blockX ) == 0, "b3vBlockMeta layout" );
+B3V_STATIC_ASSERT( offsetof( b3vBlockMeta, blockY ) == 4, "b3vBlockMeta layout" );
+B3V_STATIC_ASSERT( offsetof( b3vBlockMeta, blockZ ) == 8, "b3vBlockMeta layout" );
+B3V_STATIC_ASSERT( offsetof( b3vBlockMeta, occupiedCount ) == 12, "b3vBlockMeta layout" );
+B3V_STATIC_ASSERT( offsetof( b3vBlockMeta, flags ) == 14, "b3vBlockMeta layout" );
 
 typedef struct b3vFrameRegion
 {
@@ -29,6 +40,10 @@ typedef struct b3vFrameRegion
 } b3vFrameRegion;
 
 B3V_STATIC_ASSERT( sizeof( b3vFrameRegion ) == 16, "b3vFrameRegion must be 16 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vFrameRegion, slot ) == 0, "b3vFrameRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vFrameRegion, triStart ) == 4, "b3vFrameRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vFrameRegion, triCount ) == 8, "b3vFrameRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vFrameRegion, flags ) == 12, "b3vFrameRegion layout" );
 
 /// b3vFrameRegion::flags.
 #define B3V_REGION_FIRST_SLICE 0x1
@@ -50,11 +65,21 @@ typedef struct b3vActiveRegion
 } b3vActiveRegion;
 
 B3V_STATIC_ASSERT( sizeof( b3vActiveRegion ) == 88, "b3vActiveRegion must be 88 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, cursor ) == 0, "b3vActiveRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, revision ) == 56, "b3vActiveRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, slot ) == 64, "b3vActiveRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, blockX ) == 68, "b3vActiveRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, blockY ) == 72, "b3vActiveRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, blockZ ) == 76, "b3vActiveRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, emitted ) == 80, "b3vActiveRegion layout" );
+B3V_STATIC_ASSERT( offsetof( b3vActiveRegion, active ) == 84, "b3vActiveRegion layout" );
 
 // Memory. Allocations are B3V_ALIGNMENT aligned and tracked by b3vGetByteCount.
 // Size b3vAlloc accounts for a request of size bytes: rounded up to a multiple of B3V_ALIGNMENT.
 // Compute-memory functions sum this value per array so they match the byte counter exactly.
+// Returns -1 when size is negative or above B3V_MAX_ALLOC_BYTES.
 int64_t b3vAlignedSize( int64_t size );
+// Returns NULL for a zero or oversized request and when the allocator fails.
 void* b3vAlloc( size_t size );
 void* b3vAllocZeroed( size_t size );
 void b3vFree( void* memory, size_t size );
@@ -75,6 +100,7 @@ typedef struct b3vBitSet
 	int32_t wordCount;
 } b3vBitSet;
 
+// Returns an empty set when bitCount is not positive or the allocation fails.
 b3vBitSet b3vCreateBitSet( int32_t bitCount );
 void b3vDestroyBitSet( b3vBitSet* set );
 void b3vClearBitSet( b3vBitSet* set );
@@ -117,11 +143,17 @@ typedef struct b3vSpatialHash
 	int32_t* bucketCursor;
 	int32_t* entries;
 	int32_t* overflow;
+	// Bucket deduplication buffer. NULL when maxCellsPerItem fits B3V_HASH_STACK_CELLS.
+	int32_t* scratchBuckets;
 } b3vSpatialHash;
 
-int64_t b3vSpatialHash_ComputeMemory( int32_t bucketCount, int32_t entryCapacity, int32_t overflowCapacity );
-void b3vSpatialHash_Create( b3vSpatialHash* hash, float cellSize, int32_t bucketCount, int32_t entryCapacity,
+// Exact bytes b3vSpatialHash_Create allocates, or -1 when an argument is invalid or too large.
+int64_t b3vSpatialHash_ComputeMemory( int32_t bucketCount, int32_t entryCapacity, int32_t overflowCapacity,
+									  int32_t maxCellsPerItem );
+// hash must not own memory. On failure nothing stays allocated, *hash is zeroed and the result is false.
+bool b3vSpatialHash_Create( b3vSpatialHash* hash, float cellSize, int32_t bucketCount, int32_t entryCapacity,
 							int32_t overflowCapacity, int32_t maxCellsPerItem );
+// Destroy, build and query calls ignore a NULL, zeroed or destroyed hash.
 void b3vSpatialHash_Destroy( b3vSpatialHash* hash );
 
 // Items with boxes. active may be NULL (all active).
@@ -130,6 +162,7 @@ void b3vSpatialHash_BuildBoxes( b3vSpatialHash* hash, const b3AABB* boxes, const
 // Point items read from firstPoint with a byte stride (for example node or particle records).
 void b3vSpatialHash_BuildPoints( b3vSpatialHash* hash, const void* firstPoint, int32_t strideBytes, int32_t itemCount );
 
+// Returns -1 for a hash without storage.
 int32_t b3vSpatialHash_BucketOf( const b3vSpatialHash* hash, b3Vec3 point );
 
 // Unique ascending bucket ids covering box. Returns the count (at most capacity).

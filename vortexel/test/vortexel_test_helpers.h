@@ -107,10 +107,15 @@ b3vTaskSystem TestSerialTasks( void );
 /// order and assigns rotating worker indices, so any dependence on partitioning changes checksums.
 b3vTaskSystem TestShuffledTasks( int32_t workerCount );
 
+// The geometry helpers need the Geometry module, which an internal-only stage does not build.
+#ifndef B3V_STAGE_INTERNAL_ONLY
+
 /// Steps geometry at focus until b3vGeometry_IsBuildComplete. Returns the number of steps taken, or -1
 /// when the build is still incomplete after maxSteps.
 int32_t TestStepGeometryUntilComplete( b3vGeometry* geometry, b3Pos focus, int32_t maxSteps );
 
-/// Creates geometry from def and steps it at def->anchor until the build completes or maxSteps is
-/// reached. Returns NULL when creation fails. The caller destroys the result.
+/// Creates geometry from def and steps it at def->anchor until the build completes. Returns NULL when
+/// creation fails or the build is incomplete after maxSteps. The caller destroys the result.
 b3vGeometry* TestBuildGeometry( const b3vGeometryDef* def, int32_t maxSteps );
+
+#endif

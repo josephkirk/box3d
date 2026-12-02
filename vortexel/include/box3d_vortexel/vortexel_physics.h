@@ -58,6 +58,16 @@ typedef struct b3vParticleShape
 } b3vParticleShape;
 
 B3V_STATIC_ASSERT( sizeof( b3vParticleShape ) == 236, "b3vParticleShape must be 236 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, vertices ) == 0, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, vertexCount ) == 192, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, type ) == 196, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, circumRadius ) == 200, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, inRadius ) == 204, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, invInertia ) == 208, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, friction ) == 220, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, restitution ) == 224, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, windResponse ) == 228, "b3vParticleShape layout" );
+B3V_STATIC_ASSERT( offsetof( b3vParticleShape, flags ) == 232, "b3vParticleShape layout" );
 
 /// Particle state in anchor space. 64 bytes, GPU-uploadable.
 typedef struct b3vParticle
@@ -76,6 +86,7 @@ typedef struct b3vParticle
 } b3vParticle;
 
 B3V_STATIC_ASSERT( sizeof( b3vParticle ) == 64, "b3vParticle must be 64 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vParticle, position ) == 0, "b3vParticle layout" );
 B3V_STATIC_ASSERT( offsetof( b3vParticle, scale ) == 12, "b3vParticle layout" );
 B3V_STATIC_ASSERT( offsetof( b3vParticle, rotation ) == 16, "b3vParticle layout" );
 B3V_STATIC_ASSERT( offsetof( b3vParticle, linearVelocity ) == 32, "b3vParticle layout" );

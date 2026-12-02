@@ -58,6 +58,9 @@ typedef struct b3vTriangle
 } b3vTriangle;
 
 B3V_STATIC_ASSERT( sizeof( b3vTriangle ) == 36, "b3vTriangle must be 36 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangle, a ) == 0, "b3vTriangle layout" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangle, b ) == 12, "b3vTriangle layout" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangle, c ) == 24, "b3vTriangle layout" );
 
 /// Resumable position inside the triangle set of one provider query. Zero-initialize to start a set.
 typedef struct b3vTriangleCursor
@@ -75,6 +78,11 @@ typedef struct b3vTriangleCursor
 } b3vTriangleCursor;
 
 B3V_STATIC_ASSERT( sizeof( b3vTriangleCursor ) == 56, "b3vTriangleCursor must be 56 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangleCursor, state ) == 0, "b3vTriangleCursor layout" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangleCursor, sourceRevision ) == 32, "b3vTriangleCursor layout" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangleCursor, workBudget ) == 40, "b3vTriangleCursor layout" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangleCursor, workSpent ) == 44, "b3vTriangleCursor layout" );
+B3V_STATIC_ASSERT( offsetof( b3vTriangleCursor, done ) == 48, "b3vTriangleCursor layout" );
 
 /// Writes the next triangles of the deterministic set overlapping localBounds (anchor space), starting
 /// where cursor stopped, and returns the number written (0 to capacity). The provider stops when

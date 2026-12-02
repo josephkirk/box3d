@@ -69,11 +69,18 @@ typedef struct b3vThermalNode
 } b3vThermalNode;
 
 B3V_STATIC_ASSERT( sizeof( b3vThermalNode ) == 64, "b3vThermalNode must be 64 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalNode, position ) == 0, "b3vThermalNode layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalNode, radius ) == 12, "b3vThermalNode layout" );
 B3V_STATIC_ASSERT( offsetof( b3vThermalNode, igniteTime ) == 16, "b3vThermalNode layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalNode, burnDuration ) == 20, "b3vThermalNode layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalNode, heatAccum ) == 24, "b3vThermalNode layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalNode, burnElapsed ) == 28, "b3vThermalNode layout" );
 B3V_STATIC_ASSERT( offsetof( b3vThermalNode, incomingDir ) == 32, "b3vThermalNode layout" );
 B3V_STATIC_ASSERT( offsetof( b3vThermalNode, burnProgress ) == 44, "b3vThermalNode layout" );
 B3V_STATIC_ASSERT( offsetof( b3vThermalNode, flameTilt ) == 48, "b3vThermalNode layout" );
 B3V_STATIC_ASSERT( offsetof( b3vThermalNode, state ) == 60, "b3vThermalNode layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalNode, flags ) == 61, "b3vThermalNode layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalNode, padding ) == 62, "b3vThermalNode layout" );
 
 /// CPU event. 24 bytes.
 typedef struct b3vThermalEvent
@@ -88,6 +95,11 @@ typedef struct b3vThermalEvent
 } b3vThermalEvent;
 
 B3V_STATIC_ASSERT( sizeof( b3vThermalEvent ) == 24, "b3vThermalEvent must be 24 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalEvent, nodeIndex ) == 0, "b3vThermalEvent layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalEvent, type ) == 4, "b3vThermalEvent layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalEvent, padding ) == 5, "b3vThermalEvent layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalEvent, time ) == 8, "b3vThermalEvent layout" );
+B3V_STATIC_ASSERT( offsetof( b3vThermalEvent, position ) == 12, "b3vThermalEvent layout" );
 
 /// Stored heat source in anchor space. 32 bytes.
 typedef struct b3vHeatSource
@@ -103,6 +115,12 @@ typedef struct b3vHeatSource
 } b3vHeatSource;
 
 B3V_STATIC_ASSERT( sizeof( b3vHeatSource ) == 32, "b3vHeatSource must be 32 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vHeatSource, position ) == 0, "b3vHeatSource layout" );
+B3V_STATIC_ASSERT( offsetof( b3vHeatSource, radius ) == 12, "b3vHeatSource layout" );
+B3V_STATIC_ASSERT( offsetof( b3vHeatSource, rate ) == 16, "b3vHeatSource layout" );
+B3V_STATIC_ASSERT( offsetof( b3vHeatSource, remaining ) == 20, "b3vHeatSource layout" );
+B3V_STATIC_ASSERT( offsetof( b3vHeatSource, type ) == 24, "b3vHeatSource layout" );
+B3V_STATIC_ASSERT( offsetof( b3vHeatSource, padding ) == 28, "b3vHeatSource layout" );
 
 typedef struct b3vThermalNodeDef
 {

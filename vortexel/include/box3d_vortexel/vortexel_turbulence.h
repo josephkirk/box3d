@@ -74,6 +74,11 @@ typedef struct b3vIndoorVolume
 } b3vIndoorVolume;
 
 B3V_STATIC_ASSERT( sizeof( b3vIndoorVolume ) == 48, "b3vIndoorVolume must be 48 bytes" );
+B3V_STATIC_ASSERT( offsetof( b3vIndoorVolume, center ) == 0, "b3vIndoorVolume layout" );
+B3V_STATIC_ASSERT( offsetof( b3vIndoorVolume, blendDistance ) == 12, "b3vIndoorVolume layout" );
+B3V_STATIC_ASSERT( offsetof( b3vIndoorVolume, rotation ) == 16, "b3vIndoorVolume layout" );
+B3V_STATIC_ASSERT( offsetof( b3vIndoorVolume, halfExtents ) == 32, "b3vIndoorVolume layout" );
+B3V_STATIC_ASSERT( offsetof( b3vIndoorVolume, flags ) == 44, "b3vIndoorVolume layout" );
 
 typedef struct b3vTurbulenceDef
 {

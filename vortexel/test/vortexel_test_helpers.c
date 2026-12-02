@@ -6,6 +6,7 @@
 #include "vortexel_internal.h"
 
 #include <stdint.h>
+#include <stdio.h>
 
 typedef b3vTriangle TriangleFcn( const void* shape, b3AABB bounds, int32_t ordinal );
 
@@ -20,8 +21,9 @@ void TestResetProviderStats( TestProviderStats* stats )
 }
 
 // Shared cursor logic. total is the triangle count of the set for bounds; fcn builds one triangle.
-static int32_t ProvideTriangles( TestProviderStats* stats, uint64_t revision, int32_t total, TriangleFcn* fcn, const void* shape,
-								 b3AABB bounds, b3vTriangleCursor* cursor, b3vTriangle* triangles, int32_t capacity )
+static int32_t ProvideTriangles( TestProviderStats* stats, uint64_t revision, int32_t total, TriangleFcn* fcn,
+								 const void* shape, b3AABB bounds, b3vTriangleCursor* cursor, b3vTriangle* triangles,
+								 int32_t capacity )
 {
 	stats->callCount += 1;
 	stats->maxCapacity = b3vMaxInt( stats->maxCapacity, capacity );
@@ -175,8 +177,8 @@ int32_t TestPlaneProvider( b3AABB localBounds, b3vTriangleCursor* cursor, b3vTri
 {
 	TestPlaneContext* plane = (TestPlaneContext*)context;
 	int32_t total = PlaneOverlaps( plane, localBounds ) ? 2 : 0;
-	return ProvideTriangles( &plane->stats, plane->revision, total, PlaneTriangle, plane, localBounds, cursor, triangles,
-							 capacity );
+	return ProvideTriangles( &plane->stats, plane->revision, total, PlaneTriangle, plane, localBounds, cursor,
+							 triangles, capacity );
 }
 
 // Box
@@ -198,7 +200,8 @@ static const uint8_t s_boxFaceCorners[6][4] = {
 
 static b3Vec3 BoxCorner( b3AABB box, uint8_t code )
 {
-	b3Vec3 p = { ( code & 1u ) ? box.upperBound.x : box.lowerBound.x, ( code & 2u ) ? box.upperBound.y : box.lowerBound.y,
+	b3Vec3 p = { ( code & 1u ) ? box.upperBound.x : box.lowerBound.x,
+				 ( code & 2u ) ? box.upperBound.y : box.lowerBound.y,
 				 ( code & 4u ) ? box.upperBound.z : box.lowerBound.z };
 	return p;
 }
@@ -229,8 +232,8 @@ int32_t TestBoxProvider( b3AABB localBounds, b3vTriangleCursor* cursor, b3vTrian
 {
 	TestBoxContext* boxContext = (TestBoxContext*)context;
 	int32_t total = BoundsOverlap( boxContext->box, localBounds ) ? 12 : 0;
-	return ProvideTriangles( &boxContext->stats, boxContext->revision, total, BoxTriangle, boxContext, localBounds, cursor,
-							 triangles, capacity );
+	return ProvideTriangles( &boxContext->stats, boxContext->revision, total, BoxTriangle, boxContext, localBounds,
+							 cursor, triangles, capacity );
 }
 
 // Wall
@@ -324,8 +327,8 @@ static b3vTriangle ManyTriangle( const void* shape, b3AABB bounds, int32_t ordin
 	return triangle;
 }
 
-int32_t TestManyTriangleProvider( b3AABB localBounds, b3vTriangleCursor* cursor, b3vTriangle* triangles, int32_t capacity,
-								  void* context )
+int32_t TestManyTriangleProvider( b3AABB localBounds, b3vTriangleCursor* cursor, b3vTriangle* triangles,
+								  int32_t capacity, void* context )
 {
 	TestManyTriangleContext* many = (TestManyTriangleContext*)context;
 	int32_t total = b3vMaxInt( many->triangleCount, 0 );
@@ -368,6 +371,8 @@ b3vTaskSystem TestShuffledTasks( int32_t workerCount )
 
 // Geometry
 
+#ifndef B3V_STAGE_INTERNAL_ONLY
+
 int32_t TestStepGeometryUntilComplete( b3vGeometry* geometry, b3Pos focus, int32_t maxSteps )
 {
 	for ( int32_t step = 1; step <= maxSteps; ++step )
@@ -385,10 +390,19 @@ int32_t TestStepGeometryUntilComplete( b3vGeometry* geometry, b3Pos focus, int32
 b3vGeometry* TestBuildGeometry( const b3vGeometryDef* def, int32_t maxSteps )
 {
 	b3vGeometry* geometry = b3vGeometry_Create( def );
-	if ( geometry != NULL )
+	if ( geometry == NULL )
 	{
-		TestStepGeometryUntilComplete( geometry, def->anchor, maxSteps );
+		return NULL;
+	}
+
+	if ( TestStepGeometryUntilComplete( geometry, def->anchor, maxSteps ) < 0 )
+	{
+		fprintf( stderr, "TestBuildGeometry failed: build incomplete after %d steps\n", maxSteps );
+		b3vGeometry_Destroy( geometry );
+		return NULL;
 	}
 
 	return geometry;
 }
+
+#endif

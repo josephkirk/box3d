@@ -4,18 +4,10 @@
 option(BOX3D_VORTEXEL_TESTS "Build the Vortexel unit tests" ON)
 option(BOX3D_VORTEXEL_SAMPLES "Add the Vortexel samples to the Box3D samples app" ON)
 
+# Only implemented sources are listed. Each subsequent module registers its .c files here when implemented.
 set(BOX3D_VORTEXEL_SOURCE_FILES
 	src/vortexel_internal.h
 	src/vortexel_internal.c
-	src/vortexel_geometry.c
-	src/vortexel_geometry_raster.c
-	src/vortexel_turbulence.c
-	src/vortexel_wind_emitter.c
-	src/vortexel_thermal.c
-	src/vortexel_physics.c
-	src/vortexel_physics_shapes.c
-	src/vortexel_box3d_bridge.c
-	src/vortexel_system.c
 )
 
 set(BOX3D_VORTEXEL_INCLUDE_FILES

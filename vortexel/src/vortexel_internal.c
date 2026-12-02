@@ -12,9 +12,6 @@
 #include <malloc.h>
 #endif
 
-// Upper bound on the cells one box item may cover. Bounds the stack buffer used for bucket deduplication.
-#define B3V_HASH_MAX_ITEM_CELLS 256
-
 // Allocation
 
 static b3vAllocator s_allocator;
@@ -68,16 +65,24 @@ int64_t b3vGetByteCount( void )
 
 int64_t b3vAlignedSize( int64_t size )
 {
-	B3V_ASSERT( size >= 0 );
+	if ( size < 0 || size > B3V_MAX_ALLOC_BYTES )
+	{
+		return -1;
+	}
 	return ( size + ( B3V_ALIGNMENT - 1 ) ) & ~(int64_t)( B3V_ALIGNMENT - 1 );
 }
 
 // A zero size request returns NULL without calling the hook; b3vFree accepts NULL.
 void* b3vAlloc( size_t size )
 {
-	B3V_ASSERT( size <= (size_t)INT64_MAX / 2u );
+	// Checked before the signed conversion so huge values cannot wrap.
+	if ( size == 0u || size > (size_t)B3V_MAX_ALLOC_BYTES )
+	{
+		return NULL;
+	}
+
 	int64_t rounded = b3vAlignedSize( (int64_t)size );
-	if ( rounded == 0 )
+	if ( rounded <= 0 || s_byteCount > INT64_MAX - rounded )
 	{
 		return NULL;
 	}
@@ -92,7 +97,6 @@ void* b3vAlloc( size_t size )
 		memory = DefaultAlloc( (size_t)rounded, B3V_ALIGNMENT, NULL );
 	}
 
-	B3V_ASSERT( memory != NULL );
 	if ( memory != NULL )
 	{
 		s_byteCount += rounded;
@@ -106,7 +110,11 @@ void* b3vAllocZeroed( size_t size )
 	void* memory = b3vAlloc( size );
 	if ( memory != NULL )
 	{
-		memset( memory, 0, (size_t)b3vAlignedSize( (int64_t)size ) );
+		int64_t rounded = b3vAlignedSize( (int64_t)size );
+		if ( rounded > 0 )
+		{
+			memset( memory, 0, (size_t)rounded );
+		}
 	}
 	return memory;
 }
@@ -118,7 +126,20 @@ void b3vFree( void* memory, size_t size )
 		return;
 	}
 
+	// No allocation can have such a size, so the arguments are corrupt and nothing is released.
+	if ( size == 0u || size > (size_t)B3V_MAX_ALLOC_BYTES )
+	{
+		B3V_ASSERT( false );
+		return;
+	}
+
 	int64_t rounded = b3vAlignedSize( (int64_t)size );
+	if ( rounded <= 0 )
+	{
+		B3V_ASSERT( false );
+		return;
+	}
+
 	if ( s_hasAllocator )
 	{
 		s_allocator.freeFcn( memory, (size_t)rounded, s_allocator.context );
@@ -128,8 +149,15 @@ void b3vFree( void* memory, size_t size )
 		DefaultFree( memory, (size_t)rounded, NULL );
 	}
 
-	s_byteCount -= rounded;
-	B3V_ASSERT( s_byteCount >= 0 );
+	if ( s_byteCount >= rounded )
+	{
+		s_byteCount -= rounded;
+	}
+	else
+	{
+		B3V_ASSERT( false );
+		s_byteCount = 0;
+	}
 }
 
 // Logging
@@ -256,15 +284,29 @@ int32_t b3vPopCount64( uint64_t bits )
 
 b3vBitSet b3vCreateBitSet( int32_t bitCount )
 {
-	B3V_ASSERT( bitCount >= 0 );
-	b3vBitSet set;
-	set.wordCount = ( bitCount + 63 ) >> 6;
-	set.bits = (uint64_t*)b3vAllocZeroed( (size_t)set.wordCount * sizeof( uint64_t ) );
+	b3vBitSet set = { NULL, 0 };
+	if ( bitCount <= 0 )
+	{
+		return set;
+	}
+
+	// Widened so that bit counts near INT32_MAX do not overflow while rounding up.
+	int32_t wordCount = (int32_t)( ( (int64_t)bitCount + 63 ) >> 6 );
+	set.bits = (uint64_t*)b3vAllocZeroed( (size_t)wordCount * sizeof( uint64_t ) );
+	if ( set.bits != NULL )
+	{
+		set.wordCount = wordCount;
+	}
 	return set;
 }
 
 void b3vDestroyBitSet( b3vBitSet* set )
 {
+	if ( set == NULL || set->bits == NULL )
+	{
+		return;
+	}
+
 	b3vFree( set->bits, (size_t)set->wordCount * sizeof( uint64_t ) );
 	set->bits = NULL;
 	set->wordCount = 0;
@@ -272,10 +314,12 @@ void b3vDestroyBitSet( b3vBitSet* set )
 
 void b3vClearBitSet( b3vBitSet* set )
 {
-	if ( set->bits != NULL )
+	if ( set == NULL || set->bits == NULL )
 	{
-		memset( set->bits, 0, (size_t)set->wordCount * sizeof( uint64_t ) );
+		return;
 	}
+
+	memset( set->bits, 0, (size_t)set->wordCount * sizeof( uint64_t ) );
 }
 
 // Sorting
@@ -343,39 +387,121 @@ static int32_t CellBucket( const b3vSpatialHash* hash, int32_t cx, int32_t cy, i
 	return (int32_t)( b3vHash3i( cx, cy, cz ) & (uint32_t)( hash->bucketCount - 1 ) );
 }
 
-int64_t b3vSpatialHash_ComputeMemory( int32_t bucketCount, int32_t entryCapacity, int32_t overflowCapacity )
+static bool HasStorage( const b3vSpatialHash* hash )
 {
-	return b3vAlignedSize( ( (int64_t)bucketCount + 1 ) * 4 ) + b3vAlignedSize( (int64_t)bucketCount * 4 ) +
-		   b3vAlignedSize( (int64_t)entryCapacity * 4 ) + b3vAlignedSize( (int64_t)overflowCapacity * 4 );
+	return hash != NULL && hash->bucketStart != NULL;
 }
 
-void b3vSpatialHash_Create( b3vSpatialHash* hash, float cellSize, int32_t bucketCount, int32_t entryCapacity,
+// Aligned byte size of count indices, or -1 when such an array cannot be requested.
+static int64_t IndexArrayBytes( int64_t count )
+{
+	if ( count < 0 || count > (int64_t)( (size_t)B3V_MAX_ALLOC_BYTES / sizeof( int32_t ) ) )
+	{
+		return -1;
+	}
+	return b3vAlignedSize( count * (int64_t)sizeof( int32_t ) );
+}
+
+static int32_t ScratchCount( int32_t maxCellsPerItem )
+{
+	return maxCellsPerItem > B3V_HASH_STACK_CELLS ? maxCellsPerItem : 0;
+}
+
+int64_t b3vSpatialHash_ComputeMemory( int32_t bucketCount, int32_t entryCapacity, int32_t overflowCapacity,
+									  int32_t maxCellsPerItem )
+{
+	if ( bucketCount <= 0 || ( bucketCount & ( bucketCount - 1 ) ) != 0 || entryCapacity < 0 || overflowCapacity < 0 ||
+		 maxCellsPerItem < 1 )
+	{
+		return -1;
+	}
+
+	int64_t counts[] = { (int64_t)bucketCount + 1, bucketCount, entryCapacity, overflowCapacity,
+						 ScratchCount( maxCellsPerItem ) };
+
+	int64_t total = 0;
+	for ( int32_t i = 0; i < B3V_ARRAY_COUNT( counts ); ++i )
+	{
+		int64_t bytes = IndexArrayBytes( counts[i] );
+		if ( bytes < 0 || total > INT64_MAX - bytes )
+		{
+			return -1;
+		}
+		total += bytes;
+	}
+
+	return total;
+}
+
+// An empty array stays NULL and counts as success.
+static bool AllocIndexArray( int32_t** array, int64_t count )
+{
+	if ( count == 0 )
+	{
+		*array = NULL;
+		return true;
+	}
+
+	*array = (int32_t*)b3vAllocZeroed( (size_t)count * sizeof( int32_t ) );
+	return *array != NULL;
+}
+
+bool b3vSpatialHash_Create( b3vSpatialHash* hash, float cellSize, int32_t bucketCount, int32_t entryCapacity,
 							int32_t overflowCapacity, int32_t maxCellsPerItem )
 {
-	B3V_ASSERT( cellSize > 0.0f );
-	B3V_ASSERT( bucketCount > 0 && ( bucketCount & ( bucketCount - 1 ) ) == 0 );
-	B3V_ASSERT( entryCapacity >= 0 && overflowCapacity >= 0 );
-	B3V_ASSERT( 1 <= maxCellsPerItem && maxCellsPerItem <= B3V_HASH_MAX_ITEM_CELLS );
+	if ( hash == NULL )
+	{
+		return false;
+	}
 
 	memset( hash, 0, sizeof( *hash ) );
+
+	// A denormal cell size has an infinite inverse, which is as unusable as a zero size.
+	if ( !isfinite( cellSize ) || !( cellSize > 0.0f ) || !isfinite( 1.0f / cellSize ) ||
+		 b3vSpatialHash_ComputeMemory( bucketCount, entryCapacity, overflowCapacity, maxCellsPerItem ) < 0 )
+	{
+		return false;
+	}
+
 	hash->cellSize = cellSize;
 	hash->inverseCellSize = 1.0f / cellSize;
 	hash->bucketCount = bucketCount;
 	hash->entryCapacity = entryCapacity;
 	hash->overflowCapacity = overflowCapacity;
-	hash->maxCellsPerItem = b3vClampInt( maxCellsPerItem, 1, B3V_HASH_MAX_ITEM_CELLS );
-	hash->bucketStart = (int32_t*)b3vAllocZeroed( (size_t)( bucketCount + 1 ) * sizeof( int32_t ) );
-	hash->bucketCursor = (int32_t*)b3vAllocZeroed( (size_t)bucketCount * sizeof( int32_t ) );
-	hash->entries = (int32_t*)b3vAllocZeroed( (size_t)entryCapacity * sizeof( int32_t ) );
-	hash->overflow = (int32_t*)b3vAllocZeroed( (size_t)overflowCapacity * sizeof( int32_t ) );
+	hash->maxCellsPerItem = maxCellsPerItem;
+
+	// bucketStart comes first: b3vSpatialHash_Destroy treats a hash without it as empty.
+	bool allocated = AllocIndexArray( &hash->bucketStart, (int64_t)bucketCount + 1 ) &&
+					 AllocIndexArray( &hash->bucketCursor, bucketCount ) &&
+					 AllocIndexArray( &hash->entries, entryCapacity ) &&
+					 AllocIndexArray( &hash->overflow, overflowCapacity ) &&
+					 AllocIndexArray( &hash->scratchBuckets, ScratchCount( maxCellsPerItem ) );
+
+	if ( allocated == false )
+	{
+		b3vSpatialHash_Destroy( hash );
+		return false;
+	}
+
+	return true;
 }
 
 void b3vSpatialHash_Destroy( b3vSpatialHash* hash )
 {
-	b3vFree( hash->bucketStart, (size_t)( hash->bucketCount + 1 ) * sizeof( int32_t ) );
-	b3vFree( hash->bucketCursor, (size_t)hash->bucketCount * sizeof( int32_t ) );
-	b3vFree( hash->entries, (size_t)hash->entryCapacity * sizeof( int32_t ) );
-	b3vFree( hash->overflow, (size_t)hash->overflowCapacity * sizeof( int32_t ) );
+	if ( hash == NULL )
+	{
+		return;
+	}
+
+	if ( HasStorage( hash ) )
+	{
+		b3vFree( hash->bucketStart, ( (size_t)hash->bucketCount + 1u ) * sizeof( int32_t ) );
+		b3vFree( hash->bucketCursor, (size_t)hash->bucketCount * sizeof( int32_t ) );
+		b3vFree( hash->entries, (size_t)hash->entryCapacity * sizeof( int32_t ) );
+		b3vFree( hash->overflow, (size_t)hash->overflowCapacity * sizeof( int32_t ) );
+		b3vFree( hash->scratchBuckets, (size_t)ScratchCount( hash->maxCellsPerItem ) * sizeof( int32_t ) );
+	}
+
 	memset( hash, 0, sizeof( *hash ) );
 }
 
@@ -441,7 +567,13 @@ static int32_t CollectItemBuckets( const b3vSpatialHash* hash, b3AABB box, int32
 
 void b3vSpatialHash_BuildBoxes( b3vSpatialHash* hash, const b3AABB* boxes, const uint8_t* active, int32_t itemCount )
 {
-	int32_t buckets[B3V_HASH_MAX_ITEM_CELLS];
+	if ( HasStorage( hash ) == false )
+	{
+		return;
+	}
+
+	int32_t stackBuckets[B3V_HASH_STACK_CELLS];
+	int32_t* buckets = hash->scratchBuckets != NULL ? hash->scratchBuckets : stackBuckets;
 
 	memset( hash->bucketStart, 0, (size_t)( hash->bucketCount + 1 ) * sizeof( int32_t ) );
 	hash->entryCount = 0;
@@ -458,7 +590,7 @@ void b3vSpatialHash_BuildBoxes( b3vSpatialHash* hash, const b3AABB* boxes, const
 		}
 
 		int32_t count = CollectItemBuckets( hash, boxes[i], hash->maxCellsPerItem, buckets );
-		if ( count < 0 || entryCount + count > hash->entryCapacity )
+		if ( count < 0 || count > hash->entryCapacity - entryCount )
 		{
 			if ( hash->overflowCount < hash->overflowCapacity )
 			{
@@ -494,7 +626,7 @@ void b3vSpatialHash_BuildBoxes( b3vSpatialHash* hash, const b3AABB* boxes, const
 		}
 
 		int32_t count = CollectItemBuckets( hash, boxes[i], hash->maxCellsPerItem, buckets );
-		if ( count < 0 || written + count > hash->entryCapacity )
+		if ( count < 0 || count > hash->entryCapacity - written )
 		{
 			continue;
 		}
@@ -519,6 +651,11 @@ static b3Vec3 ReadPoint( const void* firstPoint, int32_t strideBytes, int32_t in
 
 void b3vSpatialHash_BuildPoints( b3vSpatialHash* hash, const void* firstPoint, int32_t strideBytes, int32_t itemCount )
 {
+	if ( HasStorage( hash ) == false )
+	{
+		return;
+	}
+
 	B3V_ASSERT( strideBytes >= (int32_t)sizeof( b3Vec3 ) );
 
 	memset( hash->bucketStart, 0, (size_t)( hash->bucketCount + 1 ) * sizeof( int32_t ) );
@@ -563,12 +700,23 @@ void b3vSpatialHash_BuildPoints( b3vSpatialHash* hash, const void* firstPoint, i
 
 int32_t b3vSpatialHash_BucketOf( const b3vSpatialHash* hash, b3Vec3 point )
 {
+	if ( HasStorage( hash ) == false )
+	{
+		return -1;
+	}
+
 	float inv = hash->inverseCellSize;
-	return CellBucket( hash, CellCoordinate( point.x, inv ), CellCoordinate( point.y, inv ), CellCoordinate( point.z, inv ) );
+	return CellBucket( hash, CellCoordinate( point.x, inv ), CellCoordinate( point.y, inv ),
+					   CellCoordinate( point.z, inv ) );
 }
 
 int32_t b3vSpatialHash_CollectBuckets( const b3vSpatialHash* hash, b3AABB box, int32_t* buckets, int32_t capacity )
 {
+	if ( HasStorage( hash ) == false || buckets == NULL || capacity <= 0 )
+	{
+		return 0;
+	}
+
 	float inv = hash->inverseCellSize;
 	int32_t x0 = CellCoordinate( box.lowerBound.x, inv );
 	int32_t y0 = CellCoordinate( box.lowerBound.y, inv );
@@ -616,6 +764,11 @@ int32_t b3vSpatialHash_CollectBuckets( const b3vSpatialHash* hash, b3AABB box, i
 
 void b3vSpatialHash_QueryPoint( const b3vSpatialHash* hash, b3Vec3 point, b3vSpatialHashVisitFcn* fcn, void* context )
 {
+	if ( HasStorage( hash ) == false || fcn == NULL )
+	{
+		return;
+	}
+
 	int32_t bucket = b3vSpatialHash_BucketOf( hash, point );
 	for ( int32_t e = hash->bucketStart[bucket]; e < hash->bucketStart[bucket + 1]; ++e )
 	{
@@ -705,7 +858,8 @@ float b3vBoxSignedDistance( b3Vec3 localPoint, b3Vec3 halfExtents, b3Vec3* local
 				 fabsf( localPoint.z ) - halfExtents.z };
 
 	// Zero maps to the positive side so the result never depends on the sign of zero.
-	b3Vec3 s = { localPoint.x < 0.0f ? -1.0f : 1.0f, localPoint.y < 0.0f ? -1.0f : 1.0f, localPoint.z < 0.0f ? -1.0f : 1.0f };
+	b3Vec3 s = { localPoint.x < 0.0f ? -1.0f : 1.0f, localPoint.y < 0.0f ? -1.0f : 1.0f,
+				 localPoint.z < 0.0f ? -1.0f : 1.0f };
 
 	b3Vec3 outside = { b3vMaxFloat( q.x, 0.0f ), b3vMaxFloat( q.y, 0.0f ), b3vMaxFloat( q.z, 0.0f ) };
 	float outsideLength = b3Length( outside );
