@@ -234,17 +234,39 @@ bool b3vMakeCustomShape( const b3Vec3* points, int32_t count, float weldEps, flo
 		return false;
 	}
 
+	// Points are welded as they stream in, so the input size is not limited.
+	b3Vec3 welded[B3V_MAX_PARTICLE_VERTICES];
+	int32_t uniqueCount = 0;
+	float epsSquared = weldEps * weldEps;
 	for ( int32_t i = 0; i < count; ++i )
 	{
-		if ( !isfinite( points[i].x ) || !isfinite( points[i].y ) || !isfinite( points[i].z ) )
+		b3Vec3 point = points[i];
+		if ( !isfinite( point.x ) || !isfinite( point.y ) || !isfinite( point.z ) )
 		{
 			return false;
 		}
+
+		bool duplicate = false;
+		for ( int32_t j = 0; j < uniqueCount && duplicate == false; ++j )
+		{
+			duplicate = b3DistanceSquared( point, welded[j] ) <= epsSquared;
+		}
+
+		if ( duplicate )
+		{
+			continue;
+		}
+
+		if ( uniqueCount == B3V_MAX_PARTICLE_VERTICES )
+		{
+			return false;
+		}
+
+		welded[uniqueCount] = point;
+		uniqueCount += 1;
 	}
 
-	b3Vec3 welded[B3V_MAX_PARTICLE_VERTICES];
-	int32_t uniqueCount = b3vWeldVertices( points, count, weldEps, welded, B3V_MAX_PARTICLE_VERTICES );
-	if ( uniqueCount < 4 || uniqueCount > B3V_MAX_PARTICLE_VERTICES )
+	if ( uniqueCount < 4 )
 	{
 		return false;
 	}
