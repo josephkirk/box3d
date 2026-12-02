@@ -3283,6 +3283,8 @@ w *= 1 / (1 + h * contactAngularDamping); flags |= TERRAIN_CONTACT
 apply(P, r): v += P; w += Iw^-1 * cross(r, P)
 ```
 
+On near-face static contacts (multiple vertices near the support plane), extra damping of slow angular velocity and small normal rebound velocity allows settling at default `contactIterations = 2` without jitter.
+
 **8-Corner Representative Normal** (`b3vComputeRepresentativeNormal`):
 
 ```
@@ -3324,8 +3326,12 @@ gather (parallel per i, skip NO_PARTICLE_COLLISION):
         if vn < 0: dv += -(1 + particleRestitution) * 0.5 * vn * n      // equal unit masses
         dx += 0.5 * (R - dist) * particlePushFactor * n
     deltaV[i] = dv; deltaX[i] = dx
-apply (parallel): v += deltaV; x += deltaX
-    if |deltaV| > wakeImpulseThreshold or |deltaX| > 1e-4: clear RESTING; restTime = 0
+apply (parallel):
+    if (i is RESTING) and (|deltaV| <= wakeImpulseThreshold and |deltaX| <= 1e-4): ignore sub-threshold push
+    else:
+        v += deltaV; x += deltaX
+        if (i is RESTING) and (|deltaV| > wakeImpulseThreshold or |deltaX| > 1e-4):
+            clear RESTING; restTime = 0
 ```
 
 Jacobi accumulation writes only particle `i`, so the result is identical for any thread partition. Momentum is conserved pairwise because both particles see the same symmetric pair terms.
