@@ -595,6 +595,19 @@ static void Extinguish( b3vThermalNode* node, float wetness )
 	node->flags |= (uint8_t)B3V_NODE_EXTINGUISHED;
 }
 
+// A step without exposure: heat is lost and wet nodes dry, both toward zero.
+static void Relax( b3vThermalNode* node, float coolingRate, float timeStep )
+{
+	if ( node->heatAccum > 0.0f )
+	{
+		node->heatAccum = b3vMaxFloat( 0.0f, node->heatAccum - coolingRate * timeStep );
+	}
+	else
+	{
+		node->heatAccum = b3vMinFloat( 0.0f, node->heatAccum + coolingRate * timeStep );
+	}
+}
+
 // Idle and heating nodes. Neighbors are seen only through prevState, windAtNode and their positions.
 static uint8_t AccumulateHeat( b3vThermal* thermal, int32_t i, float timeStep )
 {
@@ -625,14 +638,9 @@ static uint8_t AccumulateHeat( b3vThermal* thermal, int32_t i, float timeStep )
 		node->state = (uint8_t)b3v_thermalHeating;
 		node->heatAccum += input * timeStep;
 	}
-	else if ( node->heatAccum > 0.0f )
-	{
-		node->heatAccum = b3vMaxFloat( 0.0f, node->heatAccum - def->coolingRate * timeStep );
-	}
 	else
 	{
-		// Wet nodes dry toward zero.
-		node->heatAccum = b3vMinFloat( 0.0f, node->heatAccum + def->coolingRate * timeStep );
+		Relax( node, def->coolingRate, timeStep );
 	}
 
 	if ( node->state != (uint8_t)b3v_thermalHeating )
@@ -696,12 +704,18 @@ static void UpdateNode( b3vThermal* thermal, int32_t i, float timeStep )
 		bool burning = node->state == (uint8_t)b3v_thermalBurning;
 		bool unburned = node->state == (uint8_t)b3v_thermalIdle || node->state == (uint8_t)b3v_thermalHeating;
 		bool extinguish = ( pending & THERMAL_PENDING_EXTINGUISH ) != 0u;
-		bool ignite = ( pending & THERMAL_PENDING_IGNITE ) != 0u && extinguish == false;
+		bool ignite = ( pending & THERMAL_PENDING_IGNITE ) != 0u;
 
+		// Extinguish wins over forced ignition and over all exposure of the step.
 		if ( extinguish && ( burning || node->state == (uint8_t)b3v_thermalHeating ) )
 		{
 			Extinguish( node, thermal->def.extinguishWetness );
 			event = EventCode( b3v_thermalEventExtinguished );
+		}
+		else if ( extinguish && unburned )
+		{
+			// An idle node has nothing to put out, so it reports no event and gains no new wetness.
+			Relax( node, thermal->def.coolingRate, timeStep );
 		}
 		else if ( ignite && unburned )
 		{
