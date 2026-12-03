@@ -198,7 +198,8 @@ B3V_API b3vParticleShape b3vMakeLeafQuadShape( float halfWidth, float halfLength
 B3V_API b3vParticleShape b3vMakeRockShape( float radius, uint32_t seed );
 
 /// Welds points closer than weldEps (first occurrence wins). Writes up to capacity points and
-/// returns the unique count, which may exceed capacity.
+/// returns the unique count, which may exceed capacity. Allocation-free and thread-safe; returns
+/// -1 only when count exceeds 65536 and the unique count exceeds capacity + 256.
 B3V_API int32_t b3vWeldVertices( const b3Vec3* points, int32_t count, float weldEps, b3Vec3* welded, int32_t capacity );
 
 /// Custom convex shape from at most 16 unique points after welding. inRadiusOverride <= 0 estimates it.
