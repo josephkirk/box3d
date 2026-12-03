@@ -1,0 +1,262 @@
+<!--
+SPDX-FileCopyrightText: 2026 Nguyen Phi Hung
+SPDX-License-Identifier: MIT
+-->
+
+# Box3D Vortexel
+
+Box3D Vortexel is a modular C17 architecture for volumetric VFX and secondary simulation, integrated into Box3D by Erin Catto. It is inspired by the VORTEXEL layer of the Capcom RE Engine and is a CPU-first reimplementation of the published ideas, with flat, GPU-friendly buffers and fixed-size records.
+
+All Vortexel work is authored by **Nguyen Phi Hung**.
+
+| Module | Role |
+|---|---|
+| Geometry | Short-range signed distance field (SDF), 25 cm High-Res Occlusion, and dynamic colliders around a focus point |
+| Turbulence | Grid wind simulation, analytic wind emitters, indoor volumes, and a fallback wind model |
+| Thermal Conductor | Time-based ignition and fire spread over a graph of spherical nodes |
+| Tiny Physics | Lightweight debris and leaf particles that collide with Geometry and react to wind |
+| Box3D Bridge | Extracts triangles and colliders from a Box3D world and applies wind to dynamic shapes |
+| `b3vSystem` | One facade that creates and steps every module |
+
+Design intent: visual plausibility over physical precision, no baking step, one-way module dependencies, and a default memory footprint below 100 MiB. The full specification is in [DESIGN_SPEC.md](DESIGN_SPEC.md), and the architecture guide is in [docs/VORTEXEL_ARCHITECTURE.md](docs/VORTEXEL_ARCHITECTURE.md).
+
+## Upstream Merge Isolation
+
+Every Vortexel file lives under `vortexel/`. The only change outside that directory is this 4-line opt-in block, appended at the end of the root `CMakeLists.txt`:
+
+```cmake
+option(BOX3D_VORTEXEL "Build the Vortexel volumetric VFX module" OFF)
+if(BOX3D_VORTEXEL)
+	add_subdirectory(vortexel)
+endif()
+```
+
+With `-DBOX3D_VORTEXEL=OFF` (the default), no Vortexel code is configured or built. Because no other upstream file is modified, upstream merges stay free of conflicts apart from the unlikely case of an upstream edit at the very end of the root `CMakeLists.txt`.
+
+## Build and Test
+
+Vortexel requires CMake 3.22 or newer and a C17 compiler. The interactive samples are C++ and join the Box3D samples application.
+
+### CMake Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `BOX3D_VORTEXEL` | `OFF` | Builds the `box3d_vortexel` library (alias `box3d::vortexel`) |
+| `BOX3D_VORTEXEL_TESTS` | `ON` | Builds `vortexel_test`; skipped for shared library builds (`BUILD_SHARED_LIBS`) |
+| `BOX3D_VORTEXEL_SAMPLES` | `ON` | Adds the Vortexel samples when the `samples` target exists |
+| `BOX3D_DOUBLE_PRECISION` | `OFF` | Box3D large-world mode; the definition propagates to Vortexel through the `box3d` target |
+| `BOX3D_COMPILE_WARNING_AS_ERROR` | `OFF` | Treats warnings as errors, including in `box3d_vortexel` and `vortexel_test` |
+
+### Targets
+
+| Target | Contents |
+|---|---|
+| `box3d_vortexel` | The Vortexel library |
+| `vortexel_test` | The Vortexel test executable |
+| `samples` | The Box3D samples application, including the three Vortexel samples |
+| `test` | The upstream Box3D test executable |
+
+### Commands
+
+```sh
+# Configure from the repository root
+cmake -S . -B build -DBOX3D_VORTEXEL=ON -DBOX3D_COMPILE_WARNING_AS_ERROR=ON
+
+# Build
+cmake --build build --config Release --target box3d_vortexel vortexel_test samples test
+
+# Run the Vortexel tests (multi-configuration generators such as Visual Studio)
+build/bin/Release/vortexel_test
+```
+
+The location of the executables depends on the CMake generator. For a large-world build, configure a separate directory:
+
+```sh
+cmake -S . -B build-double -DBOX3D_VORTEXEL=ON -DBOX3D_DOUBLE_PRECISION=ON -DBOX3D_COMPILE_WARNING_AS_ERROR=ON
+cmake --build build-double --config Release --target vortexel_test
+```
+
+## Click-to-Go Quickstart
+
+`b3vSystem_CreateForWorld` builds every module with default settings and reads geometry directly from an existing Box3D world. The world must use a length unit of 1 meter.
+
+```c
+#include "box3d/box3d.h"
+#include "box3d_vortexel/vortexel.h"
+
+b3vSystem* vortexel = b3vSystem_CreateForWorld( worldId, b3Pos_zero ); // returns NULL on failure
+
+b3vDebugDraw draw = b3vDefaultDebugDraw();
+draw.drawSegmentFcn = MyDrawSegment; // supplied by the application
+draw.drawPointFcn = MyDrawPoint;     // supplied by the application
+draw.flags = B3V_DRAW_GEOMETRY_BLOCKS | B3V_DRAW_COLLIDERS;
+
+while ( running )
+{
+	b3World_Step( worldId, timeStep, 4 );
+
+	b3Pos focus = cameraPosition; // usually the camera or the player
+	b3vSystem_Step( vortexel, focus, timeStep );
+
+	draw.cullCenter = focus;
+	b3vSystem_Draw( vortexel, &draw );
+}
+
+b3vSystem_Destroy( vortexel );
+```
+
+Notes:
+
+- Call `b3vSystem_Step` once per frame after `b3World_Step`, from a thread that does not race the world step.
+- The geometry window builds over many frames. With default budgets a sparse full window takes about 132 frames.
+- After any change to static geometry (creating or destroying static shapes or bodies, moving static bodies, or editing mesh, height-field, hull, or compound data in place), call `b3vBridge_NotifyStaticChanged( b3vSystem_GetBridge( vortexel ) )`. This protects a region that is being gathered across frames. To rebuild blocks that were already committed, also call `b3vGeometry_RequestBuild` for the affected bounds.
+- Wind does not push rigid bodies unless `b3vSystemDef::applyWindToBodies` is `true`.
+- World-space convenience queries: `b3vSystem_SampleWind`, `b3vSystem_SampleDistance`, and `b3vSystem_Raycast`.
+
+### Selecting Modules
+
+Set `b3vSystemDef::moduleFlags` to any combination of `b3v_moduleGeometry`, `b3v_moduleTurbulence`, `b3v_moduleThermal`, and `b3v_modulePhysics` (default `b3v_moduleAll`). A missing dependency degrades cleanly, and the accessor of a disabled module returns `NULL`.
+
+```c
+b3vSystemDef def = b3vDefaultSystemDef();
+def.worldId = worldId;
+def.moduleFlags = b3v_moduleGeometry | b3v_moduleTurbulence;
+def.turbulence.globalWind = (b3Vec3){ 5.0f, 0.0f, 0.0f };
+def.applyWindToBodies = true;
+
+b3vSystem* vortexel = b3vSystem_Create( &def );
+```
+
+Each module can also be used directly through its own header (`b3vGeometry_Create`, `b3vTurbulence_Create`, `b3vThermal_Create`, `b3vPhysics_Create`). Without a world, leave `worldId` null and optionally supply `b3vGeometryDef::triangleProvider`.
+
+## Module and File Map
+
+### Headers (`vortexel/include/box3d_vortexel/`)
+
+| Header | Contents |
+|---|---|
+| `vortexel.h` | Umbrella header and the `b3vSystem` facade |
+| `vortexel_base.h` | Export macros, allocator hooks, task system, hashing, random numbers, math and anchor helpers |
+| `vortexel_types.h` | Shared records, module flags, memory limits, emitter and collider records, debug draw adapter, statistics |
+| `vortexel_geometry.h` | Geometry module API |
+| `vortexel_turbulence.h` | Turbulence module API |
+| `vortexel_thermal.h` | Thermal Conductor API |
+| `vortexel_physics.h` | Tiny Physics API |
+| `vortexel_box3d_bridge.h` | Box3D Bridge API |
+
+### Sources (`vortexel/src/`)
+
+| Source | Contents |
+|---|---|
+| `vortexel_internal.h`, `vortexel_internal.c` | Allocation tracking, logging, parallel loops, bit sets, sorting, spatial hash, noise, closest-point math |
+| `vortexel_geometry.c` | Geometry lifetime, window scrolling, queues, queries, colliders, debug draw |
+| `vortexel_geometry_raster.c` | Triangle subdivision, SDF and occlusion rasterization, halo copy |
+| `vortexel_turbulence.c` | Wind grid lifetime, masks, solver, sampling, debug draw |
+| `vortexel_wind_emitter.c` | Analytic emitter evaluation and emitter registry |
+| `vortexel_thermal.c` | Thermal nodes, links, heat sources, state machine, events |
+| `vortexel_physics.c` | Particle lifetime, stepping, contacts, resting and wake-up |
+| `vortexel_physics_shapes.c` | Particle shape builders and vertex welding |
+| `vortexel_box3d_bridge.c` | Triangle extraction, collider gathering, wind application |
+| `vortexel_system.c` | `b3vSystem` facade and system memory budget |
+
+### Tests (`vortexel/test/`)
+
+| File | Contents |
+|---|---|
+| `vortexel_test_main.c` | Test runner and `DefaultMemoryBudgetTest` |
+| `vortexel_test_macros.h` | Test macros |
+| `vortexel_test_helpers.h`, `vortexel_test_helpers.c` | Shared triangle providers and serial or shuffled task systems |
+| `test_vortexel_internal.c` | Internal utility suite (`TestVortexelInternal`) |
+| `test_vortexel_geometry.c` | `VortexelGeometryTest` |
+| `test_vortexel_turbulence.c` | `VortexelTurbulenceTest` |
+| `test_vortexel_thermal.c` | `VortexelThermalTest` |
+| `test_vortexel_physics.c` | `VortexelPhysicsTest` |
+| `test_vortexel_integration.c` | `VortexelIntegrationTest` (`I1` to `I9`, built against real Box3D worlds) |
+
+### Samples (`vortexel/samples/`)
+
+| File | Contents |
+|---|---|
+| `sample_vortexel.cpp` | The `Geometry SDF`, `Wind Tunnel`, and `Grass Fire and Debris` samples |
+| `CMakeLists.txt` | Adds the sample source to the upstream `samples` target without editing `samples/` |
+
+## Memory Footprint
+
+These are the live allocation sizes of the default definitions. `b3vCompute*Memory` returns exactly the number of bytes that the matching create call allocates (`1 MiB = 1,048,576 B`).
+
+| Component | MiB | Bytes | Limit |
+|---|---|---|---|
+| Geometry | 38.38 MiB | 40,247,488 B | 65 MiB |
+| Turbulence | 10.06 MiB | 10,553,152 B | 15 MiB |
+| Thermal | 4.54 MiB | 4,760,000 B | 5 MiB |
+| Physics | 1.21 MiB | 1,266,656 B | 10 MiB |
+| **Combined core** (four modules) | **54.19 MiB** | **56,827,296 B** | below 100 MiB |
+| **Click-to-Go system** (four modules, bridge, system scratch) | **54.34 MiB** | **56,976,480 B** | below 100 MiB |
+
+The Click-to-Go system adds 149,184 B for the facade object, the bridge, and the collider scratch. With `BOX3D_DOUBLE_PRECISION=ON`, some objects are slightly larger: Turbulence is 10,553,184 B, the combined core is 56,827,328 B, and the Click-to-Go system is 56,976,576 B.
+
+Where most of the memory goes:
+
+| Module | Dominant allocations |
+|---|---|
+| Geometry | SDF pool and occlusion pool, 16,777,216 B each (32,768 blocks of 512 B) |
+| Turbulence | 64 x 32 x 64 cells with staggered face velocities, scratch faces, and per-cell fields |
+| Thermal | 32,768 nodes of 64 B plus up to 12 links per node |
+| Physics | 10,000 particles of 64 B plus per-particle solver buffers |
+
+`b3vSystem_Create` checks every module against `b3vMemoryLimits` (the total must stay strictly below 100 MiB) before it allocates anything. `b3vComputeSystemMemory` reports the budget of a definition in advance, and `b3vGetByteCount` reports the bytes currently allocated by Vortexel.
+
+## Interactive Samples
+
+Build the `samples` target with `BOX3D_VORTEXEL=ON`, run the Box3D samples application, and open the **Vortexel** category. Each sample steps a `b3vSystem` focused on the camera pivot, uses a thread pool of up to 8 workers, and shows live statistics (step time, memory per module, blocks, queue, wind cells, thermal nodes, and particles) in its ImGui panel.
+
+### Geometry SDF
+
+A wave height field, static hull buildings, a thin roof box in the thin collider category, and a torus mesh.
+
+| Control | Action |
+|---|---|
+| Left click | Ray cast against the occlusion grid and show the hit point and normal |
+| `Blocks`, `SDF surface points`, `Colliders`, `Build queue` | Debug draw toggles |
+| `Occlusion slice`, `Slice height` | Occlusion display at an adjustable height |
+| `Draw radius` | Culling radius of the debug draw |
+| `Manual build` | Turns automatic building off |
+| `Build half extent`, `Build Around Cursor`, `Clear` | Size of a manual build region, build it, or free all blocks |
+
+### Wind Tunnel
+
+Canyon walls, a hollow house with an indoor volume, a rotating kinematic paddle that occludes wind, and light dynamic crates that the wind pushes.
+
+| Control | Action |
+|---|---|
+| Left click | Spawn a sphere blast emitter that lives for 1 second |
+| `Wind direction`, `Wind speed` | Global wind sliders |
+| `Simulation (off = fallback)` | Switch between the grid simulation and the analytic fallback |
+| `Cone Fan`, `Cylinder Vortex`, `Box Calm Zone`, `None` | Emitter presets |
+| `Wind arrows on slice`, `Pressure (red +, green -)`, `Injection mask`, `Slice height` | Slice visualizations |
+| `Emitters`, `Indoor volumes`, `Colliders`, `Draw radius` | Debug draw toggles and culling radius |
+
+The panel also prints the sampled wind at the cursor.
+
+### Grass Fire and Debris
+
+A hilly height field covered by 19,600 grass nodes at 0.8 m spacing, scattered rocks, pebbles, and a kinematic capsule sword.
+
+| Control | Action |
+|---|---|
+| Left click | Ignite grass (forced ignite source) |
+| `E` or `Extinguish (E)` | Extinguish around the cursor |
+| `B` or `Debris (B)` | Spawn 500 debris particles (tetrahedron, box, rock, triangular prism) |
+| `L` or `Leaves (L)` | Spawn 300 leaves that show the wake-up overreaction |
+| `S` or `Sword (S)` | Sweep the sword and launch pebbles |
+| `Ignite at cursor` | Ignite without clicking in the scene |
+| `Regrow grass`, `Clear particles` | Reset all nodes, or remove particles and respawn the pebbles |
+| `Wind speed`, `Wind direction` | Drive downwind fire spread and flame tilt |
+| `Thermal nodes and flame tilt`, `Thermal links`, `Particles`, `Particle contacts`, `Colliders` | Debug draw toggles |
+| `Wind arrows on slice`, `Slice height`, `Draw radius` | Wind slice and culling radius |
+
+The panel counts thermal events read from `b3vThermal_GetEvents`.
+
+## License
+
+MIT. Copyright 2026 Nguyen Phi Hung.
