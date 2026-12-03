@@ -335,7 +335,7 @@ void b3vSystem_Step( b3vSystem* system, b3Pos focus, float timeStep )
 		b3vPhysics_Step( system->physics, timeStep );
 	}
 
-	if ( system->def.applyWindToBodies && system->bridge != NULL && system->turbulence != NULL )
+	if ( timeStep > 0.0f && system->def.applyWindToBodies && system->bridge != NULL && system->turbulence != NULL )
 	{
 		(void)b3vBridge_ApplyWind( system->bridge, FocusBox( localFocus, system->def.windBodyRadius ), SystemSampleWind,
 								   system->turbulence );

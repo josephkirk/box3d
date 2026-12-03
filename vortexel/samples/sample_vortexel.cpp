@@ -192,24 +192,24 @@ public:
 		unsigned hardware = std::thread::hardware_concurrency();
 		int count = hardware > 1u ? (int)hardware : 1;
 		m_workerCount = count < 8 ? count : 8;
-		for ( int i = 1; i < m_workerCount; ++i )
+		try
 		{
-			m_threads.emplace_back( [this, i] { WorkerLoop( i ); } );
+			m_threads.reserve( (size_t)( m_workerCount - 1 ) );
+			for ( int i = 1; i < m_workerCount; ++i )
+			{
+				m_threads.emplace_back( [this, i] { WorkerLoop( i ); } );
+			}
+		}
+		catch ( ... )
+		{
+			Shutdown();
+			throw;
 		}
 	}
 
 	~VortexelTaskPool()
 	{
-		{
-			std::lock_guard<std::mutex> lock( m_mutex );
-			m_quit = true;
-			m_generation += 1;
-		}
-		m_wake.notify_all();
-		for ( std::thread& thread : m_threads )
-		{
-			thread.join();
-		}
+		Shutdown();
 	}
 
 	VortexelTaskPool( const VortexelTaskPool& ) = delete;
@@ -282,6 +282,23 @@ private:
 			}
 			int32_t end = m_itemCount - start > m_range ? start + m_range : m_itemCount;
 			m_task( start, end, workerIndex, m_taskContext );
+		}
+	}
+
+	void Shutdown()
+	{
+		{
+			std::lock_guard<std::mutex> lock( m_mutex );
+			m_quit = true;
+			m_generation += 1;
+		}
+		m_wake.notify_all();
+		for ( std::thread& thread : m_threads )
+		{
+			if ( thread.joinable() )
+			{
+				thread.join();
+			}
 		}
 	}
 
@@ -398,9 +415,12 @@ public:
 		Sample::Step();
 		UpdateCursor();
 		float timeStep = SystemTimeStep();
-		PreSystemStep( timeStep );
-		b3vSystem_Step( m_system, m_camera->m_pivot, timeStep );
-		PostSystemStep( timeStep );
+		if ( timeStep > 0.0f )
+		{
+			PreSystemStep( timeStep );
+			b3vSystem_Step( m_system, m_camera->m_pivot, timeStep );
+			PostSystemStep( timeStep );
+		}
 	}
 
 	void Render() override
