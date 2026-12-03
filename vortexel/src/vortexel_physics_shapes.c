@@ -10,6 +10,9 @@
 // Unique points b3vWeldVertices remembers on the stack once its output is full.
 #define B3V_WELD_EXTRA_POINTS 256
 
+// Largest input b3vWeldVertices can count once both are full. It bounds the stack bit set of kept points.
+#define B3V_WELD_MAX_COUNTED_POINTS 65536
+
 static b3vParticleShape MakeShape( b3vParticleShapeType type, int32_t vertexCount )
 {
 	b3vParticleShape shape;
@@ -195,15 +198,11 @@ static bool HasNearbyPoint( const b3Vec3* kept, int32_t keptCount, b3Vec3 point,
 	return false;
 }
 
-// Unique count for any set, remembering the kept points in a temporary bit set. Returns -1 when out of memory.
+// Unique count of at most B3V_WELD_MAX_COUNTED_POINTS points, remembering the kept points in a stack bit set.
 static int32_t CountUniquePoints( const b3Vec3* points, int32_t count, float epsSquared )
 {
-	b3vBitSet kept = b3vCreateBitSet( count );
-	if ( kept.bits == NULL )
-	{
-		b3vLog( "b3vWeldVertices: out of memory while counting %d points", count );
-		return -1;
-	}
+	uint64_t keptBits[B3V_WELD_MAX_COUNTED_POINTS / 64];
+	memset( keptBits, 0, (size_t)( ( count + 63 ) / 64 ) * sizeof( uint64_t ) );
 
 	int32_t uniqueCount = 0;
 	for ( int32_t i = 0; i < count; ++i )
@@ -211,7 +210,8 @@ static int32_t CountUniquePoints( const b3Vec3* points, int32_t count, float eps
 		bool duplicate = false;
 		for ( int32_t j = 0; j < i && duplicate == false; ++j )
 		{
-			duplicate = b3vGetBit( &kept, j ) && b3DistanceSquared( points[i], points[j] ) <= epsSquared;
+			bool kept = ( keptBits[j >> 6] & ( (uint64_t)1 << ( j & 63 ) ) ) != 0;
+			duplicate = kept && b3DistanceSquared( points[i], points[j] ) <= epsSquared;
 		}
 
 		if ( duplicate )
@@ -219,11 +219,10 @@ static int32_t CountUniquePoints( const b3Vec3* points, int32_t count, float eps
 			continue;
 		}
 
-		b3vSetBit( &kept, i );
+		keptBits[i >> 6] |= (uint64_t)1 << ( i & 63 );
 		uniqueCount += 1;
 	}
 
-	b3vDestroyBitSet( &kept );
 	return uniqueCount;
 }
 
@@ -234,7 +233,7 @@ int32_t b3vWeldVertices( const b3Vec3* points, int32_t count, float weldEps, b3V
 		return 0;
 	}
 
-	// The kept points fill the output first and then the stack buffer, so most sets need no allocation.
+	// The kept points fill the output first and then the stack buffer, which serves any input size.
 	b3Vec3 extra[B3V_WELD_EXTRA_POINTS];
 	int32_t outputCapacity = welded != NULL ? b3vMaxInt( capacity, 0 ) : 0;
 	int32_t outputCount = 0;
@@ -258,10 +257,15 @@ int32_t b3vWeldVertices( const b3Vec3* points, int32_t count, float weldEps, b3V
 			extra[extraCount] = points[i];
 			extraCount += 1;
 		}
-		else
+		else if ( count <= B3V_WELD_MAX_COUNTED_POINTS )
 		{
 			// The output is complete. Only the total remains.
 			return CountUniquePoints( points, count, epsSquared );
+		}
+		else
+		{
+			b3vLog( "b3vWeldVertices: cannot count the unique vertices of %d points", count );
+			return -1;
 		}
 	}
 
