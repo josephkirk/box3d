@@ -1410,6 +1410,41 @@ static int ColliderAabbQueryCase( void )
 	b3vGeometry_SetColliders( geometry, NULL, 0 );
 	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, wide, indices, 8 ) == 0 );
 	b3vGeometry_Destroy( geometry );
+
+	b3vDynamicCollider single = b3vMakeSphereCollider( b3Vec3_zero, 1.0f );
+
+	b3vGeometryDef zeroEntry = MakeDef( NULL, NULL, 14, 14, 14, 8 );
+	zeroEntry.colliderEntryCapacity = 0;
+	zeroEntry.colliderOverflowCapacity = 8;
+	zeroEntry.colliderQueryMargin = 0.0f;
+	b3vGeometry* gZeroEntry = b3vGeometry_Create( &zeroEntry );
+	VENSURE( gZeroEntry != NULL );
+	b3vGeometry_SetColliders( gZeroEntry, &single, 1 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( gZeroEntry, wide, indices, 8 ) == 1 );
+	VENSURE( indices[0] == 0 );
+	b3vGeometry_Destroy( gZeroEntry );
+
+	b3vGeometryDef zeroOverflow = MakeDef( NULL, NULL, 14, 14, 14, 8 );
+	zeroOverflow.colliderEntryCapacity = 16;
+	zeroOverflow.colliderOverflowCapacity = 0;
+	zeroOverflow.colliderQueryMargin = 0.0f;
+	b3vGeometry* gZeroOverflow = b3vGeometry_Create( &zeroOverflow );
+	VENSURE( gZeroOverflow != NULL );
+	b3vGeometry_SetColliders( gZeroOverflow, &single, 1 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( gZeroOverflow, wide, indices, 8 ) == 1 );
+	VENSURE( indices[0] == 0 );
+	b3vGeometry_Destroy( gZeroOverflow );
+
+	b3vGeometryDef zeroBoth = MakeDef( NULL, NULL, 14, 14, 14, 8 );
+	zeroBoth.colliderEntryCapacity = 0;
+	zeroBoth.colliderOverflowCapacity = 0;
+	zeroBoth.colliderQueryMargin = 0.0f;
+	b3vGeometry* gZeroBoth = b3vGeometry_Create( &zeroBoth );
+	VENSURE( gZeroBoth != NULL );
+	b3vGeometry_SetColliders( gZeroBoth, &single, 1 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( gZeroBoth, wide, indices, 8 ) == 0 );
+	b3vGeometry_Destroy( gZeroBoth );
+
 	return 0;
 }
 

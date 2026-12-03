@@ -1213,14 +1213,25 @@ int32_t b3vGeometry_QueryCollidersInAABB( const b3vGeometry* geometry, b3AABB lo
 	}
 
 	EntryRun runs[COLLIDER_QUERY_BUCKETS + 1];
+	int32_t runCount = 0;
 	for ( int32_t b = 0; b < bucketCount; ++b )
 	{
-		runs[b].next = hash->entries + hash->bucketStart[buckets[b]];
-		runs[b].end = hash->entries + hash->bucketStart[buckets[b] + 1];
+		int32_t start = hash->bucketStart[buckets[b]];
+		int32_t end = hash->bucketStart[buckets[b] + 1];
+		if ( start < end )
+		{
+			runs[runCount].next = hash->entries + start;
+			runs[runCount].end = hash->entries + end;
+			runCount += 1;
+		}
 	}
-	runs[bucketCount].next = hash->overflow;
-	runs[bucketCount].end = hash->overflow + hash->overflowCount;
-	MergeRuns( runs, bucketCount + 1, &query );
+	if ( hash->overflowCount > 0 )
+	{
+		runs[runCount].next = hash->overflow;
+		runs[runCount].end = hash->overflow + hash->overflowCount;
+		runCount += 1;
+	}
+	MergeRuns( runs, runCount, &query );
 	return query.total;
 }
 
