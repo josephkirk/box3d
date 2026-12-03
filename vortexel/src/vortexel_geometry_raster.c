@@ -8,13 +8,8 @@
 #include <float.h>
 #include <string.h>
 
-// Shared Geometry declarations. vortexel_geometry.c and vortexel_geometry_raster.c hold identical copies,
-// which must be edited together.
-
-// Distance and alignment of every interior sample of one region.
 #define B3V_SCRATCH_FLOATS ( 2 * B3V_BLOCK_INTERIOR_COUNT )
 
-// Block storage addressed by toroidal window slots.
 typedef struct b3vBlockGrid
 {
 	int32_t* blockIndex;
@@ -31,10 +26,8 @@ typedef struct b3vBlockGrid
 	int32_t blockCount[3];
 	int32_t windowMin[3];
 	float voxelSize;
-	float occlusionBias;
 } b3vBlockGrid;
 
-// Regions gathered in one step and the buffers that rasterize them.
 typedef struct b3vRasterFrame
 {
 	const b3vFrameRegion* regions;
@@ -42,10 +35,11 @@ typedef struct b3vRasterFrame
 	const b3vTriangle* staging;
 	float* regionScratch;
 	float* activeScratch;
+	uint64_t* regionOcclusion;
+	uint64_t* activeOcclusion;
 	int32_t regionCount;
 	int32_t sampleThreshold;
 	int32_t maxDepth;
-	// Results of the rasterization pass.
 	int64_t samples;
 	int32_t leaves;
 } b3vRasterFrame;
@@ -57,8 +51,6 @@ void b3vBlockGrid_MarkHaloDependents( b3vBlockGrid* grid, int32_t blockX, int32_
 void b3vBlockGrid_Rasterize( const b3vBlockGrid* grid, b3vRasterFrame* frame, const b3vTaskSystem* taskSystem );
 int32_t b3vBlockGrid_Commit( b3vBlockGrid* grid, const b3vRasterFrame* frame );
 void b3vBlockGrid_UpdateHalos( b3vBlockGrid* grid, const b3vTaskSystem* taskSystem );
-
-// End of the shared declarations.
 
 // Candidates closer than this in voxels are ties, decided by face alignment.
 #define DISTANCE_TIE 1e-5f
@@ -270,7 +262,65 @@ static void RasterizeLeaf( const b3vTriangle* tri, const int32_t lo[3], float h,
 	}
 }
 
-// Integer totals per worker. Their sum does not depend on how the regions were partitioned.
+static void ClipOcclusionRange( const b3vTriangle* tri, const int32_t lo[3], float subH, float radius, SampleRange* range )
+{
+	b3Vec3 lowerBound = b3Min( tri->a, b3Min( tri->b, tri->c ) );
+	b3Vec3 upperBound = b3Max( tri->a, b3Max( tri->b, tri->c ) );
+	const float lower[3] = { lowerBound.x, lowerBound.y, lowerBound.z };
+	const float upper[3] = { upperBound.x, upperBound.y, upperBound.z };
+	for ( int32_t axis = 0; axis < 3; ++axis )
+	{
+		float base = (float)( B3V_OCCLUSION_SUBDIV * lo[axis] ) + 0.5f;
+		float first = ceilf( ( lower[axis] - radius ) / subH - base );
+		float last = floorf( ( upper[axis] + radius ) / subH - base );
+		range->first[axis] = (int32_t)b3vClampFloat( first, 0.0f, (float)B3V_BLOCK_OCCLUSION_INTERIOR );
+		range->last[axis] = (int32_t)b3vClampFloat( last, -1.0f, (float)( B3V_BLOCK_OCCLUSION_INTERIOR - 1 ) );
+	}
+}
+
+static void MarkLeafOcclusion( const b3vTriangle* tri, const int32_t lo[3], float h, uint64_t* words )
+{
+	float subH = h / (float)B3V_OCCLUSION_SUBDIV;
+	float radius = 0.5f * subH * 1.7320508f;
+	float radiusSquared = radius * radius;
+	SampleRange range;
+	ClipOcclusionRange( tri, lo, subH, radius, &range );
+
+	b3Vec3 n = b3Cross( b3Sub( tri->b, tri->a ), b3Sub( tri->c, tri->a ) );
+	float planeLimit = 1.001f * radiusSquared * b3LengthSquared( n );
+
+	for ( int32_t oz = range.first[2]; oz <= range.last[2]; ++oz )
+	{
+		for ( int32_t oy = range.first[1]; oy <= range.last[1]; ++oy )
+		{
+			for ( int32_t ox = range.first[0]; ox <= range.last[0]; ++ox )
+			{
+				int32_t bit = b3vBlockOcclusionBitIndex( ox, oy, oz );
+				uint64_t mask = (uint64_t)1 << ( bit & 63 );
+				if ( ( words[bit >> 6] & mask ) != 0u )
+				{
+					continue;
+				}
+
+				b3Vec3 p = { ( (float)( B3V_OCCLUSION_SUBDIV * lo[0] + ox ) + 0.5f ) * subH,
+							 ( (float)( B3V_OCCLUSION_SUBDIV * lo[1] + oy ) + 0.5f ) * subH,
+							 ( (float)( B3V_OCCLUSION_SUBDIV * lo[2] + oz ) + 0.5f ) * subH };
+				float side = b3Dot( b3Sub( p, tri->a ), n );
+				if ( side * side > planeLimit )
+				{
+					continue;
+				}
+
+				b3Vec3 closest = b3vClosestPointOnTriangle( p, tri->a, tri->b, tri->c );
+				if ( b3LengthSquared( b3Sub( p, closest ) ) <= radiusSquared )
+				{
+					words[bit >> 6] |= mask;
+				}
+			}
+		}
+	}
+}
+
 typedef struct RasterCounter
 {
 	int64_t samples;
@@ -301,9 +351,17 @@ static float MaxExtent( const b3vTriangle* tri )
 	return b3vMaxFloat( hi.x - lo.x, b3vMaxFloat( hi.y - lo.y, hi.z - lo.z ) );
 }
 
-// Depth first quadtree traversal of one source triangle.
+static uint64_t* RegionOcclusion( const b3vRasterFrame* frame, int32_t regionIndex )
+{
+	if ( ( frame->regions[regionIndex].flags & B3V_REGION_ACTIVE_SCRATCH ) != 0 )
+	{
+		return frame->activeOcclusion;
+	}
+	return frame->regionOcclusion + (size_t)regionIndex * B3V_BLOCK_OCCLUSION_WORDS;
+}
+
 static void RasterizeRef( const b3vRasterFrame* frame, b3vPackedTriRef root, const int32_t lo[3], float h, float* scratch,
-						  RasterCounter* counter )
+						  uint64_t* occlusion, RasterCounter* counter )
 {
 	b3vPackedTriRef stack[3 * B3V_MAX_SUBDIV_DEPTH + 1];
 	int32_t top = 0;
@@ -320,11 +378,9 @@ static void RasterizeRef( const b3vRasterFrame* frame, b3vPackedTriRef root, con
 			continue;
 		}
 
-		// The band pads every box, so splitting a triangle no wider than the band only repeats samples.
 		if ( count > frame->sampleThreshold && (int32_t)b3vTriRefDepth( ref ) < frame->maxDepth &&
 			 MaxExtent( &tri ) > B3V_SDF_BAND_VOXELS * h )
 		{
-			// Pushed in reverse so that child 0 pops first.
 			for ( int32_t code = 3; code >= 0; --code )
 			{
 				stack[top++] = b3vTriRefChild( ref, (uint32_t)code );
@@ -333,6 +389,7 @@ static void RasterizeRef( const b3vRasterFrame* frame, b3vPackedTriRef root, con
 		}
 
 		RasterizeLeaf( &tri, lo, h, &range, scratch );
+		MarkLeafOcclusion( &tri, lo, h, occlusion );
 		counter->samples += count;
 		counter->leaves += 1;
 	}
@@ -348,8 +405,10 @@ static void RasterizeRegions( int32_t startIndex, int32_t endIndex, int32_t work
 	{
 		const b3vFrameRegion* region = frame->regions + r;
 		float* scratch = RegionScratch( frame, r );
+		uint64_t* occlusion = RegionOcclusion( frame, r );
 		if ( ( region->flags & B3V_REGION_FIRST_SLICE ) != 0 )
 		{
+			memset( occlusion, 0, B3V_BLOCK_OCCLUSION_WORDS * sizeof( uint64_t ) );
 			for ( int32_t j = 0; j < B3V_BLOCK_INTERIOR_COUNT; ++j )
 			{
 				scratch[2 * j] = FLT_MAX;
@@ -363,7 +422,7 @@ static void RasterizeRegions( int32_t startIndex, int32_t endIndex, int32_t work
 
 		for ( int32_t t = 0; t < region->triCount; ++t )
 		{
-			RasterizeRef( frame, frame->rootRefs[region->triStart + t], lo, context->grid->voxelSize, scratch,
+			RasterizeRef( frame, frame->rootRefs[region->triStart + t], lo, context->grid->voxelSize, scratch, occlusion,
 						  context->counters + workerIndex );
 		}
 	}
@@ -388,14 +447,6 @@ void b3vBlockGrid_Rasterize( const b3vBlockGrid* grid, b3vRasterFrame* frame, co
 
 // Commit
 
-static void SetOcclusionBit( uint64_t* words, int32_t lx, int32_t ly, int32_t lz, uint8_t code, float bias )
-{
-	// Derived from the stored code so that distance and occlusion always agree.
-	bool occluded = code != B3V_SDF_UNSET && b3vDecodeSdf( code ) <= bias;
-	uint64_t mask = (uint64_t)1 << ( ly * 8 + lx );
-	words[lz] = occluded ? ( words[lz] | mask ) : ( words[lz] & ~mask );
-}
-
 static bool IsTouched( const float* scratch )
 {
 	for ( int32_t j = 0; j < B3V_BLOCK_INTERIOR_COUNT; ++j )
@@ -408,12 +459,11 @@ static bool IsTouched( const float* scratch )
 	return false;
 }
 
-static void WriteInterior( b3vBlockGrid* grid, int32_t slot, int32_t pool, const float* scratch )
+static void WriteInterior( b3vBlockGrid* grid, int32_t slot, int32_t pool, const float* scratch, const uint64_t* occlusion )
 {
 	uint8_t* codes = grid->sdfPool + (size_t)pool * B3V_BLOCK_SAMPLE_COUNT;
 	uint64_t* words = grid->occlusionPool + (size_t)pool * B3V_BLOCK_OCCLUSION_WORDS;
 
-	int32_t occupied = 0;
 	for ( int32_t lz = 0; lz < B3V_BLOCK_INTERIOR; ++lz )
 	{
 		for ( int32_t ly = 0; ly < B3V_BLOCK_INTERIOR; ++ly )
@@ -423,10 +473,15 @@ static void WriteInterior( b3vBlockGrid* grid, int32_t slot, int32_t pool, const
 				float distance = scratch[2 * ( ( lz * 7 + ly ) * 7 + lx )];
 				uint8_t code = distance == FLT_MAX ? (uint8_t)B3V_SDF_UNSET : b3vEncodeSdf( distance );
 				codes[b3vBlockSampleIndex( lx, ly, lz )] = code;
-				SetOcclusionBit( words, lx, ly, lz, code, grid->occlusionBias );
 			}
 		}
-		occupied += b3vPopCount64( words[lz] & B3V_OCCLUSION_INTERIOR_MASK );
+	}
+
+	int32_t occupied = 0;
+	for ( int32_t w = 0; w < B3V_BLOCK_OCCLUSION_WORDS; ++w )
+	{
+		words[w] = occlusion[w];
+		occupied += b3vPopCount64( occlusion[w] );
 	}
 
 	grid->meta[pool].occupiedCount = (uint16_t)occupied;
@@ -476,16 +531,57 @@ int32_t b3vBlockGrid_Commit( b3vBlockGrid* grid, const b3vRasterFrame* frame )
 			grid->meta[pool] = meta;
 		}
 
-		WriteInterior( grid, slot, pool, scratch );
+		WriteInterior( grid, slot, pool, scratch, RegionOcclusion( frame, r ) );
 		b3vBlockGrid_MarkHaloDependents( grid, block[0], block[1], block[2] );
 	}
 	return overflows;
 }
 
-// Halo copy
+static int32_t BlockColor( const b3vBlockMeta* meta )
+{
+	return ( meta->blockX & 1 ) | ( ( meta->blockY & 1 ) << 1 ) | ( ( meta->blockZ & 1 ) << 2 );
+}
 
-// Each task writes only the halo samples of its own block and reads only interior codes of neighbors.
-// Occlusion halo bits are derived from the copied code, so no occlusion word is shared between tasks.
+static void CopySdfHalo( uint8_t* codes, const uint8_t* const neighbors[8] )
+{
+	for ( int32_t lz = 0; lz < B3V_BLOCK_SIZE; ++lz )
+	{
+		for ( int32_t ly = 0; ly < B3V_BLOCK_SIZE; ++ly )
+		{
+			int32_t first = ( ly == 7 || lz == 7 ) ? 0 : 7;
+			for ( int32_t lx = first; lx < B3V_BLOCK_SIZE; ++lx )
+			{
+				int32_t ex = lx == 7, ey = ly == 7, ez = lz == 7;
+				const uint8_t* source = neighbors[ex + 2 * ey + 4 * ez];
+				uint8_t code = source != NULL ? source[b3vBlockSampleIndex( lx - 7 * ex, ly - 7 * ey, lz - 7 * ez )]
+											  : (uint8_t)B3V_SDF_UNSET;
+				codes[b3vBlockSampleIndex( lx, ly, lz )] = code;
+			}
+		}
+	}
+}
+
+static void CopyOcclusionHalo( uint64_t* words, const uint64_t* const neighbors[8] )
+{
+	for ( int32_t oz = 0; oz < B3V_BLOCK_OCCLUSION_SIZE; ++oz )
+	{
+		int32_t ez = oz >= B3V_OCCLUSION_HALO_START;
+		int32_t sz = oz - ez * B3V_BLOCK_OCCLUSION_INTERIOR;
+		for ( int32_t oy = 0; oy < B3V_BLOCK_OCCLUSION_SIZE; ++oy )
+		{
+			int32_t ey = oy >= B3V_OCCLUSION_HALO_START;
+			int32_t sy = oy - ey * B3V_BLOCK_OCCLUSION_INTERIOR;
+			const uint64_t* base = ( ey | ez ) != 0 ? neighbors[2 * ey + 4 * ez] : words;
+			const uint64_t* side = neighbors[1 + 2 * ey + 4 * ez];
+			uint32_t low = base != NULL ? b3vBlockOcclusionRow( base, sy, sz ) & 0x3FFFu : 0u;
+			uint32_t high = side != NULL ? b3vBlockOcclusionRow( side, sy, sz ) & 0x3u : 0u;
+			uint64_t row = (uint64_t)( low | ( high << B3V_OCCLUSION_HALO_START ) );
+			int32_t bit = b3vBlockOcclusionBitIndex( 0, oy, oz );
+			words[bit >> 6] = ( words[bit >> 6] & ~( (uint64_t)0xFFFF << ( bit & 63 ) ) ) | ( row << ( bit & 63 ) );
+		}
+	}
+}
+
 static void CopyHalos( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
@@ -495,41 +591,26 @@ static void CopyHalos( int32_t startIndex, int32_t endIndex, int32_t workerIndex
 	{
 		int32_t pool = grid->blockIndex[grid->haloWorklist[i]];
 		const b3vBlockMeta* meta = grid->meta + pool;
-		uint8_t* codes = grid->sdfPool + (size_t)pool * B3V_BLOCK_SAMPLE_COUNT;
-		uint64_t* words = grid->occlusionPool + (size_t)pool * B3V_BLOCK_OCCLUSION_WORDS;
 
-		const uint8_t* neighbors[8] = { NULL };
+		const uint8_t* codes[8] = { NULL };
+		const uint64_t* words[8] = { NULL };
 		for ( int32_t e = 1; e < 8; ++e )
 		{
 			int32_t slot = b3vBlockGrid_Slot( grid, meta->blockX + ( e & 1 ), meta->blockY + ( ( e >> 1 ) & 1 ),
 											  meta->blockZ + ( e >> 2 ) );
 			if ( slot >= 0 && grid->blockIndex[slot] != B3V_NULL_BLOCK )
 			{
-				neighbors[e] = grid->sdfPool + (size_t)grid->blockIndex[slot] * B3V_BLOCK_SAMPLE_COUNT;
+				codes[e] = grid->sdfPool + (size_t)grid->blockIndex[slot] * B3V_BLOCK_SAMPLE_COUNT;
+				words[e] = grid->occlusionPool + (size_t)grid->blockIndex[slot] * B3V_BLOCK_OCCLUSION_WORDS;
 			}
 		}
 
-		for ( int32_t lz = 0; lz < B3V_BLOCK_SIZE; ++lz )
-		{
-			for ( int32_t ly = 0; ly < B3V_BLOCK_SIZE; ++ly )
-			{
-				// Rows outside the y and z halo planes only have their last sample in the halo.
-				int32_t first = ( ly == 7 || lz == 7 ) ? 0 : 7;
-				for ( int32_t lx = first; lx < B3V_BLOCK_SIZE; ++lx )
-				{
-					int32_t ex = lx == 7, ey = ly == 7, ez = lz == 7;
-					const uint8_t* source = neighbors[ex + 2 * ey + 4 * ez];
-					uint8_t code = source != NULL ? source[b3vBlockSampleIndex( lx - 7 * ex, ly - 7 * ey, lz - 7 * ez )]
-												  : (uint8_t)B3V_SDF_UNSET;
-					codes[b3vBlockSampleIndex( lx, ly, lz )] = code;
-					SetOcclusionBit( words, lx, ly, lz, code, grid->occlusionBias );
-				}
-			}
-		}
+		CopySdfHalo( grid->sdfPool + (size_t)pool * B3V_BLOCK_SAMPLE_COUNT, codes );
+		CopyOcclusionHalo( grid->occlusionPool + (size_t)pool * B3V_BLOCK_OCCLUSION_WORDS, words );
 	}
 }
 
-void b3vBlockGrid_UpdateHalos( b3vBlockGrid* grid, const b3vTaskSystem* taskSystem )
+static int32_t CollectHaloWork( b3vBlockGrid* grid, int32_t color )
 {
 	int32_t count = 0;
 	for ( int32_t w = 0; w < grid->haloDirty.wordCount; ++w )
@@ -537,12 +618,26 @@ void b3vBlockGrid_UpdateHalos( b3vBlockGrid* grid, const b3vTaskSystem* taskSyst
 		uint64_t word = grid->haloDirty.bits[w];
 		for ( int32_t b = 0; word != 0u; ++b, word >>= 1 )
 		{
-			if ( ( word & 1u ) != 0u && grid->blockIndex[64 * w + b] != B3V_NULL_BLOCK )
+			if ( ( word & 1u ) == 0u )
+			{
+				continue;
+			}
+			int32_t pool = grid->blockIndex[64 * w + b];
+			if ( pool != B3V_NULL_BLOCK && BlockColor( grid->meta + pool ) == color )
 			{
 				grid->haloWorklist[count++] = 64 * w + b;
 			}
 		}
 	}
+	return count;
+}
+
+void b3vBlockGrid_UpdateHalos( b3vBlockGrid* grid, const b3vTaskSystem* taskSystem )
+{
+	for ( int32_t color = 0; color < 8; ++color )
+	{
+		int32_t count = CollectHaloWork( grid, color );
+		b3vRunParallelFor( taskSystem, CopyHalos, count, 4, grid );
+	}
 	b3vClearBitSet( &grid->haloDirty );
-	b3vRunParallelFor( taskSystem, CopyHalos, count, 4, grid );
 }

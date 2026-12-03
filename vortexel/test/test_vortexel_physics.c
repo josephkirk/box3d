@@ -1450,10 +1450,318 @@ static int DeterminismTest( void )
 	return 0;
 }
 
+static int RoundShapeBuilderTest( void )
+{
+	b3vParticleShape sphere = b3vMakeSphereShape( 0.2f );
+	VENSURE( sphere.type == (uint32_t)b3v_particleSphere && sphere.vertexCount == 0 );
+	VENSURE( sphere.circumRadius == 0.2f && sphere.inRadius == 0.2f );
+	VENSURE_SMALL( sphere.invInertia.x - 62.5f, 1.0e-3f );
+	VENSURE( sphere.invInertia.y == sphere.invInertia.x && sphere.invInertia.z == sphere.invInertia.x );
+	VENSURE( CheckMaterial( &sphere, 0.6f, 0.25f, 0.05f, 0u ) == 0 );
+
+	b3vParticleShape capsule = b3vMakeCapsuleShape( 0.1f, 0.3f );
+	VENSURE( capsule.type == (uint32_t)b3v_particleCapsule && capsule.vertexCount == 2 );
+	VENSURE( capsule.vertices[0].x == 0.0f && capsule.vertices[0].y == -0.3f && capsule.vertices[0].z == 0.0f );
+	VENSURE( capsule.vertices[1].x == 0.0f && capsule.vertices[1].y == 0.3f && capsule.vertices[1].z == 0.0f );
+	VENSURE_SMALL( capsule.circumRadius - 0.4f, 1.0e-6f );
+	VENSURE( capsule.inRadius == 0.1f );
+	VENSURE_SMALL( capsule.invInertia.x - 20.93244f, 1.0e-3f );
+	VENSURE_SMALL( capsule.invInertia.y - 207.5472f, 1.0e-2f );
+	VENSURE( capsule.invInertia.z == capsule.invInertia.x );
+	VENSURE( CheckMaterial( &capsule, 0.6f, 0.25f, 0.05f, 0u ) == 0 );
+
+	b3vPhysicsDef def = MakePhysicsDef( 4 );
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+	VENSURE( b3vPhysics_AddShape( physics, &sphere ) == 0 );
+	VENSURE( b3vPhysics_AddShape( physics, &capsule ) == 1 );
+	b3vParticleShape broken = capsule;
+	broken.vertexCount = 1;
+	VENSURE( b3vPhysics_AddShape( physics, &broken ) == -1 );
+	broken = b3vMakeBoxShape( Vec( 0.1f, 0.1f, 0.1f ) );
+	broken.vertexCount = 0;
+	VENSURE( b3vPhysics_AddShape( physics, &broken ) == -1 );
+	b3vPhysics_Destroy( physics );
+	return 0;
+}
+
+static int AddRoundShapes( b3vPhysics* physics )
+{
+	b3vParticleShape sphere = b3vMakeSphereShape( 0.2f );
+	b3vParticleShape capsule = b3vMakeCapsuleShape( 0.1f, 0.3f );
+	VENSURE( b3vPhysics_AddShape( physics, &sphere ) == 0 );
+	VENSURE( b3vPhysics_AddShape( physics, &capsule ) == 1 );
+	return 0;
+}
+
+static int RoundShapeDropTest( void )
+{
+	float ground = 0.0f;
+	TestPlaneContext plane = TestMakePlaneContext( Vec( 0.0f, 1.0f, 0.0f ), ground );
+	b3vGeometryDef geometryDef = MakeGeometryDef( TestPlaneProvider, &plane );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	b3vPhysicsDef def = MakePhysicsDef( 4 );
+	def.geometry = geometry;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+	VENSURE( AddRoundShapes( physics ) == 0 );
+
+	b3vParticleDef defs[2];
+	defs[0] = MakeParticleDef( 0, Vec( -2.0f, 2.0f, 0.2f ) );
+	defs[1] = MakeParticleDef( 1, Vec( 2.0f, 2.0f, 0.3f ) );
+	defs[1].rotation = b3MakeQuatFromAxisAngle( Vec( 0.0f, 0.0f, 1.0f ), 1.3f );
+	VENSURE( b3vPhysics_Spawn( physics, defs, 2 ) == 2 );
+
+	float rebound[2] = { 0.0f, 0.0f };
+	for ( int32_t step = 0; step < 600; ++step )
+	{
+		b3vPhysics_Step( physics, TIME_STEP );
+		for ( int32_t i = 0; i < 2; ++i )
+		{
+			rebound[i] = b3vMaxFloat( rebound[i], Particle( physics, i )->linearVelocity.y );
+		}
+	}
+
+	const b3vParticle* ball = Particle( physics, 0 );
+	const b3vParticle* rod = Particle( physics, 1 );
+	printf( "    round drop: rebound %g and %g, heights %g and %g\n", rebound[0], rebound[1], ball->position.y,
+			rod->position.y );
+	VENSURE( rebound[0] > 0.5f && rebound[0] < 4.0f );
+	VENSURE( rebound[1] > 0.1f && rebound[1] < 4.0f );
+	VENSURE( ( ball->flags & B3V_PARTICLE_RESTING ) != 0 && ( rod->flags & B3V_PARTICLE_RESTING ) != 0 );
+	VENSURE_SMALL( ball->position.y - ( ground + 0.2f ), 0.02f );
+	VENSURE_SMALL( rod->position.y - ( ground + 0.1f ), 0.02f );
+	b3Vec3 axis = b3RotateVector( rod->rotation, Vec( 0.0f, 1.0f, 0.0f ) );
+	VENSURE_SMALL( axis.y, 0.05f );
+	VENSURE( b3vPhysics_GetStats( physics ).restingCount == 2 );
+	VENSURE( b3vPhysics_GetStats( physics ).terrainContacts == 2 );
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
+static int RoundShapeRollingTest( void )
+{
+	TestPlaneContext plane = TestMakePlaneContext( Vec( 0.0f, 1.0f, 0.0f ), 0.0f );
+	b3vGeometryDef geometryDef = MakeGeometryDef( TestPlaneProvider, &plane );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	b3vPhysicsDef def = MakePhysicsDef( 4 );
+	def.geometry = geometry;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+	VENSURE( AddRoundShapes( physics ) == 0 );
+
+	b3vParticleDef defs[2];
+	defs[0] = MakeParticleDef( 0, Vec( -8.0f, 0.2f, -3.0f ) );
+	defs[0].linearVelocity = Vec( 3.0f, 0.0f, 0.0f );
+	defs[1] = MakeParticleDef( 1, Vec( -8.0f, 0.1f, 3.0f ) );
+	defs[1].rotation = b3MakeQuatFromAxisAngle( Vec( 1.0f, 0.0f, 0.0f ), 0.5f * B3_PI );
+	defs[1].linearVelocity = Vec( 3.0f, 0.0f, 0.0f );
+	VENSURE( b3vPhysics_Spawn( physics, defs, 2 ) == 2 );
+
+	StepFrames( physics, 30 );
+	for ( int32_t i = 0; i < 2; ++i )
+	{
+		const b3vParticle* p = Particle( physics, i );
+		float radius = i == 0 ? 0.2f : 0.1f;
+		VENSURE( p->linearVelocity.x > 0.5f );
+		VENSURE( p->angularVelocity.z < -1.0f );
+		VENSURE_SMALL( p->linearVelocity.x + p->angularVelocity.z * radius, 0.15f );
+	}
+
+	StepFrames( physics, 900 );
+	for ( int32_t i = 0; i < 2; ++i )
+	{
+		const b3vParticle* p = Particle( physics, i );
+		printf( "    round roll: particle %d stopped at x %g\n", i, p->position.x );
+		VENSURE( ( p->flags & B3V_PARTICLE_RESTING ) != 0 );
+		VENSURE( p->position.x > -6.5f && p->position.x < 8.0f );
+		VENSURE( b3Length( p->linearVelocity ) == 0.0f && b3Length( p->angularVelocity ) == 0.0f );
+	}
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
+static int RoundShapeColliderTest( void )
+{
+	b3vGeometryDef geometryDef = MakeGeometryDef( NULL, NULL );
+	b3vGeometry* geometry = b3vGeometry_Create( &geometryDef );
+	VENSURE( geometry != NULL );
+
+	b3vDynamicCollider colliders[2];
+	colliders[0] = b3vMakeBoxCollider( Vec( 0.0f, -0.5f, 0.0f ), b3Quat_identity, Vec( 5.0f, 0.5f, 5.0f ) );
+	colliders[0].flags = B3V_COLLIDER_PUSHES_PARTICLES | B3V_COLLIDER_THIN_STATIC;
+	b3vGeometry_SetColliders( geometry, colliders, 1 );
+
+	b3vPhysicsDef def = MakePhysicsDef( 4 );
+	def.geometry = geometry;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+	VENSURE( AddRoundShapes( physics ) == 0 );
+	b3vParticleDef defs[2];
+	defs[0] = MakeParticleDef( 0, Vec( 0.0f, 0.2f, -0.2f ) );
+	defs[1] = MakeParticleDef( 1, Vec( 0.0f, 0.1f, 0.35f ) );
+	defs[1].rotation = b3MakeQuatFromAxisAngle( Vec( 1.0f, 0.0f, 0.0f ), 0.5f * B3_PI );
+	VENSURE( b3vPhysics_Spawn( physics, defs, 2 ) == 2 );
+
+	StepFrames( physics, 180 );
+	VENSURE( b3vPhysics_GetStats( physics ).restingCount == 2 );
+	VENSURE( b3vPhysics_GetStats( physics ).colliderContacts == 2 );
+	VENSURE_SMALL( Particle( physics, 0 )->position.y - 0.2f, 0.02f );
+	VENSURE_SMALL( Particle( physics, 1 )->position.y - 0.1f, 0.02f );
+
+	colliders[1] = b3vMakeBoxCollider( Vec( -0.7f, 0.15f, 0.0f ), b3Quat_identity, Vec( 0.05f, 0.2f, 1.0f ) );
+	colliders[1].linearVelocity = Vec( 4.0f, 0.0f, 0.0f );
+	for ( int32_t step = 0; step < 30; ++step )
+	{
+		colliders[1].center.x += colliders[1].linearVelocity.x * TIME_STEP;
+		b3vGeometry_SetColliders( geometry, colliders, 2 );
+		b3vPhysics_Step( physics, TIME_STEP );
+	}
+
+	for ( int32_t i = 0; i < 2; ++i )
+	{
+		const b3vParticle* p = Particle( physics, i );
+		VENSURE( ( p->flags & B3V_PARTICLE_RESTING ) == 0 );
+		VENSURE( p->position.x > 0.8f );
+		VENSURE( p->linearVelocity.x > 0.5f );
+	}
+
+	b3vPhysics_Destroy( physics );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
+static int RoundShapePairTest( void )
+{
+	b3vPhysicsDef def = MakePhysicsDef( 4 );
+	def.gravity = b3Vec3_zero;
+	def.linearDamping = 0.0f;
+	def.angularDamping = 0.0f;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+	VENSURE( AddRoundShapes( physics ) == 0 );
+
+	b3vParticleDef defs[2];
+	defs[0] = MakeParticleDef( 0, Vec( -0.4f, 0.0f, 0.0f ) );
+	defs[0].linearVelocity = Vec( 1.5f, 0.0f, 0.0f );
+	defs[1] = MakeParticleDef( 1, Vec( 0.4f, 0.0f, 0.0f ) );
+	defs[1].linearVelocity = Vec( -0.5f, 0.0f, 0.0f );
+	VENSURE( b3vPhysics_Spawn( physics, defs, 2 ) == 2 );
+
+	int32_t contactSteps = 0;
+	float closest = 1.0f;
+	for ( int32_t i = 0; i < 60; ++i )
+	{
+		b3vPhysics_Step( physics, TIME_STEP );
+		contactSteps += b3vPhysics_GetStats( physics ).particleContacts > 0 ? 1 : 0;
+		closest = b3vMinFloat( closest, b3Distance( Particle( physics, 0 )->position, Particle( physics, 1 )->position ) );
+	}
+
+	b3Vec3 d = b3Sub( Particle( physics, 1 )->position, Particle( physics, 0 )->position );
+	b3Vec3 relative = b3Sub( Particle( physics, 1 )->linearVelocity, Particle( physics, 0 )->linearVelocity );
+	VENSURE( contactSteps > 0 );
+	VENSURE( closest > 0.25f && closest < 0.3f );
+	VENSURE( b3Length( d ) > 0.3f );
+	VENSURE( b3Dot( relative, d ) > 0.0f );
+
+	b3vPhysics_Destroy( physics );
+	return 0;
+}
+
+typedef struct RoundDrawCounter
+{
+	int32_t spheres;
+	int32_t capsules;
+	int32_t boxes;
+	float sphereRadius;
+	float capsuleLength;
+	float capsuleRadius;
+} RoundDrawCounter;
+
+static void RecordSphere( b3Pos center, float radius, uint32_t color, void* context )
+{
+	B3V_UNUSED( center );
+	B3V_UNUSED( color );
+	RoundDrawCounter* counter = (RoundDrawCounter*)context;
+	counter->spheres += 1;
+	counter->sphereRadius = radius;
+}
+
+static void RecordCapsule( b3Pos p1, b3Pos p2, float radius, uint32_t color, void* context )
+{
+	B3V_UNUSED( color );
+	RoundDrawCounter* counter = (RoundDrawCounter*)context;
+	counter->capsules += 1;
+	counter->capsuleLength = b3Length( b3SubPos( p2, p1 ) );
+	counter->capsuleRadius = radius;
+}
+
+static void RecordBox( b3Pos center, b3Quat rotation, b3Vec3 halfExtents, uint32_t color, void* context )
+{
+	B3V_UNUSED( center );
+	B3V_UNUSED( rotation );
+	B3V_UNUSED( halfExtents );
+	B3V_UNUSED( color );
+	( (RoundDrawCounter*)context )->boxes += 1;
+}
+
+static int RoundShapeDrawTest( void )
+{
+	b3vPhysicsDef def = MakePhysicsDef( 4 );
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+	VENSURE( AddRoundShapes( physics ) == 0 );
+	b3vParticleDef defs[2];
+	defs[0] = MakeParticleDef( 0, Vec( 0.0f, 0.0f, 0.0f ) );
+	defs[0].scale = 2.0f;
+	defs[1] = MakeParticleDef( 1, Vec( 1.0f, 0.0f, 0.0f ) );
+	defs[1].scale = 2.0f;
+	VENSURE( b3vPhysics_Spawn( physics, defs, 2 ) == 2 );
+
+	RoundDrawCounter counter = { 0 };
+	b3vDebugDraw draw = b3vDefaultDebugDraw();
+	draw.drawSphereFcn = RecordSphere;
+	draw.drawCapsuleFcn = RecordCapsule;
+	draw.context = &counter;
+	draw.flags = B3V_DRAW_PARTICLES;
+	draw.cullRadius = 100.0f;
+	draw.maxPrimitives = 100;
+	b3vPhysics_Draw( physics, &draw );
+	VENSURE( counter.spheres == 1 && counter.capsules == 1 );
+	VENSURE_SMALL( counter.sphereRadius - 0.4f, 1.0e-6f );
+	VENSURE_SMALL( counter.capsuleRadius - 0.2f, 1.0e-6f );
+	VENSURE_SMALL( counter.capsuleLength - 1.2f, 1.0e-5f );
+
+	RoundDrawCounter fallback = { 0 };
+	draw.drawSphereFcn = NULL;
+	draw.drawCapsuleFcn = NULL;
+	draw.drawBoxFcn = RecordBox;
+	draw.context = &fallback;
+	b3vPhysics_Draw( physics, &draw );
+	VENSURE( fallback.boxes == 2 );
+
+	b3vPhysics_Destroy( physics );
+	return 0;
+}
+
 int VortexelPhysicsTest( void )
 {
 	VRUN_SUBTEST( LayoutTest );
 	VRUN_SUBTEST( ShapeBuilderTest );
+	VRUN_SUBTEST( RoundShapeBuilderTest );
+	VRUN_SUBTEST( RoundShapeDropTest );
+	VRUN_SUBTEST( RoundShapeRollingTest );
+	VRUN_SUBTEST( RoundShapeColliderTest );
+	VRUN_SUBTEST( RoundShapePairTest );
+	VRUN_SUBTEST( RoundShapeDrawTest );
 	VRUN_SUBTEST( WeldingTest );
 	VRUN_SUBTEST( LargeInputWeldingTest );
 	VRUN_SUBTEST( RepresentativeNormalTest );

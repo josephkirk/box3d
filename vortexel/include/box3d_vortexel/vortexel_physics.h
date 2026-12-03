@@ -35,6 +35,8 @@ typedef enum b3vParticleShapeType
 	b3v_particleLeafQuad = 4,
 	b3v_particleRock = 5,
 	b3v_particleCustom = 6,
+	b3v_particleSphere = 7,
+	b3v_particleCapsule = 8,
 	b3v_particleShapeTypeCount
 } b3vParticleShapeType;
 
@@ -196,6 +198,8 @@ B3V_API b3vParticleShape b3vMakeTriPrismShape( float radius, float halfHeight );
 B3V_API b3vParticleShape b3vMakeLeafQuadShape( float halfWidth, float halfLength, float halfThickness );
 /// Icosahedron with deterministic radial jitter in [0.75, 1] * radius.
 B3V_API b3vParticleShape b3vMakeRockShape( float radius, uint32_t seed );
+B3V_API b3vParticleShape b3vMakeSphereShape( float radius );
+B3V_API b3vParticleShape b3vMakeCapsuleShape( float radius, float halfHeight );
 
 /// Welds points closer than weldEps (first occurrence wins). Writes up to capacity points and
 /// returns the unique count, which may exceed capacity. Allocation-free and thread-safe; returns

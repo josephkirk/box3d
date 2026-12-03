@@ -246,9 +246,24 @@ void b3vPhysics_Destroy( b3vPhysics* physics )
 
 // Shapes and particles
 
+static bool HasValidVertexCount( const b3vParticleShape* shape )
+{
+	switch ( shape->type )
+	{
+		case b3v_particleSphere:
+			return shape->vertexCount == 0;
+
+		case b3v_particleCapsule:
+			return shape->vertexCount == 2;
+
+		default:
+			return shape->vertexCount >= 1 && shape->vertexCount <= B3V_MAX_PARTICLE_VERTICES;
+	}
+}
+
 static bool IsValidShape( const b3vParticleShape* shape )
 {
-	if ( shape->vertexCount < 1 || shape->vertexCount > B3V_MAX_PARTICLE_VERTICES )
+	if ( HasValidVertexCount( shape ) == false )
 	{
 		return false;
 	}
@@ -480,9 +495,38 @@ static void SettleFaceContact( const b3vPhysicsDef* def, b3vParticle* particle, 
 	particle->angularVelocity = b3MulSV( damping, particle->angularVelocity );
 }
 
-// Resolves the vertices against the plane with normal n at signed distance centerDistance below the
-// particle center. collider is NULL for static terrain. The caller has passed the circumsphere test, which
-// is what counts as touching.
+static int32_t ContactPointCount( const b3vParticleShape* shape )
+{
+	return shape->type == (uint32_t)b3v_particleSphere ? 1 : shape->vertexCount;
+}
+
+static b3Vec3 ContactArm( const b3vParticle* particle, const b3vParticleShape* shape, b3Vec3 n, int32_t k )
+{
+	float radius = shape->inRadius * particle->scale;
+	if ( shape->type == (uint32_t)b3v_particleSphere )
+	{
+		return b3MulSV( -radius, n );
+	}
+
+	b3Vec3 r = b3RotateVector( particle->rotation, b3MulSV( particle->scale, shape->vertices[k] ) );
+	return shape->type == (uint32_t)b3v_particleCapsule ? b3MulSub( r, radius, n ) : r;
+}
+
+static int32_t SettleSupportCount( const b3vParticleShape* shape )
+{
+	switch ( shape->type )
+	{
+		case b3v_particleSphere:
+			return 1;
+
+		case b3v_particleCapsule:
+			return 2;
+
+		default:
+			return B3V_PHYSICS_SETTLE_VERTICES;
+	}
+}
+
 static void SolvePlaneContact( const b3vPhysicsDef* def, b3vParticle* particle, const b3vParticleShape* shape, b3Vec3 n,
 							   float centerDistance, const b3vDynamicCollider* collider, float subStep )
 {
@@ -493,9 +537,10 @@ static void SolvePlaneContact( const b3vPhysicsDef* def, b3vParticle* particle, 
 	float minSeparation = 0.0f;
 	float supportSeparation = def->linearSlop + B3V_PHYSICS_SETTLE_SUPPORT_BAND * shape->circumRadius * particle->scale;
 
-	for ( int32_t k = 0; k < shape->vertexCount; ++k )
+	int32_t pointCount = ContactPointCount( shape );
+	for ( int32_t k = 0; k < pointCount; ++k )
 	{
-		b3Vec3 r = b3RotateVector( particle->rotation, b3MulSV( particle->scale, shape->vertices[k] ) );
+		b3Vec3 r = ContactArm( particle, shape, n, k );
 		float separation = b3Dot( n, r ) + centerDistance;
 		supportCount += separation < supportSeparation ? 1 : 0;
 		if ( separation >= def->linearSlop )
@@ -550,7 +595,7 @@ static void SolvePlaneContact( const b3vPhysicsDef* def, b3vParticle* particle, 
 	// A moving collider keeps driving its particles, so only static surfaces settle them.
 	bool still = collider == NULL || ( b3LengthSquared( collider->linearVelocity ) == 0.0f &&
 									   b3LengthSquared( collider->angularVelocity ) == 0.0f );
-	if ( still && contactCount > 0 && supportCount >= B3V_PHYSICS_SETTLE_VERTICES )
+	if ( still && contactCount > 0 && supportCount >= SettleSupportCount( shape ) )
 	{
 		SettleFaceContact( def, particle, n, subStep );
 	}
@@ -1127,31 +1172,69 @@ b3Pos b3vPhysics_GetAnchor( const b3vPhysics* physics )
 
 // Debug draw
 
-static void DrawParticle( const b3vPhysics* physics, const b3vParticle* particle, const b3vDebugDraw* draw )
+static bool DrawRoundParticle( const b3vPhysics* physics, const b3vParticle* particle, uint32_t color,
+							   const b3vDebugDraw* draw )
+{
+	const b3vParticleShape* shape = physics->shapes + particle->shapeIndex;
+	float radius = shape->inRadius * particle->scale;
+	if ( shape->type == (uint32_t)b3v_particleSphere && draw->drawSphereFcn != NULL )
+	{
+		draw->drawSphereFcn( b3vToWorld( physics->def.anchor, particle->position ), radius, color, draw->context );
+		return true;
+	}
+
+	if ( shape->type == (uint32_t)b3v_particleCapsule && draw->drawCapsuleFcn != NULL )
+	{
+		b3Vec3 p1 = b3Add( particle->position,
+						   b3RotateVector( particle->rotation, b3MulSV( particle->scale, shape->vertices[0] ) ) );
+		b3Vec3 p2 = b3Add( particle->position,
+						   b3RotateVector( particle->rotation, b3MulSV( particle->scale, shape->vertices[1] ) ) );
+		draw->drawCapsuleFcn( b3vToWorld( physics->def.anchor, p1 ), b3vToWorld( physics->def.anchor, p2 ), radius, color,
+							  draw->context );
+		return true;
+	}
+	return false;
+}
+
+static bool DrawParticle( const b3vPhysics* physics, const b3vParticle* particle, const b3vDebugDraw* draw )
 {
 	const b3vParticleShape* shape = physics->shapes + particle->shapeIndex;
 	uint32_t color = ( particle->flags & B3V_PARTICLE_RESTING ) != 0 ? 0x806A50u : 0xC0A080u;
 
-	if ( draw->drawBoxFcn == NULL )
+	if ( DrawRoundParticle( physics, particle, color, draw ) )
 	{
-		b3Pos position = b3vToWorld( physics->def.anchor, particle->position );
-		draw->drawPointFcn( position, 4.0f, color, draw->context );
-		return;
+		return true;
 	}
 
-	b3Vec3 lower = shape->vertices[0];
-	b3Vec3 upper = shape->vertices[0];
+	if ( draw->drawBoxFcn == NULL )
+	{
+		if ( draw->drawPointFcn == NULL )
+		{
+			return false;
+		}
+		draw->drawPointFcn( b3vToWorld( physics->def.anchor, particle->position ), 4.0f, color, draw->context );
+		return true;
+	}
+
+	b3Vec3 lower = shape->vertexCount > 0 ? shape->vertices[0] : b3Vec3_zero;
+	b3Vec3 upper = lower;
 	for ( int32_t k = 1; k < shape->vertexCount; ++k )
 	{
 		lower = b3Min( lower, shape->vertices[k] );
 		upper = b3Max( upper, shape->vertices[k] );
 	}
 
-	// The vertex bounds need not be centered on the vertex centroid.
+	bool round = shape->type == (uint32_t)b3v_particleSphere || shape->type == (uint32_t)b3v_particleCapsule;
+	float pad = round ? shape->inRadius : 0.0f;
+	b3Vec3 padding = { pad, pad, pad };
+	lower = b3Sub( lower, padding );
+	upper = b3Add( upper, padding );
+
 	b3Vec3 offset = b3RotateVector( particle->rotation, b3MulSV( 0.5f * particle->scale, b3Add( lower, upper ) ) );
 	b3Pos center = b3vToWorld( physics->def.anchor, b3Add( particle->position, offset ) );
 	b3Vec3 halfExtents = b3MulSV( 0.5f * particle->scale, b3Sub( upper, lower ) );
 	draw->drawBoxFcn( center, particle->rotation, halfExtents, color, draw->context );
+	return true;
 }
 
 void b3vPhysics_Draw( const b3vPhysics* physics, const b3vDebugDraw* draw )
@@ -1161,7 +1244,9 @@ void b3vPhysics_Draw( const b3vPhysics* physics, const b3vDebugDraw* draw )
 		return;
 	}
 
-	bool shapes = ( draw->flags & B3V_DRAW_PARTICLES ) != 0 && ( draw->drawBoxFcn != NULL || draw->drawPointFcn != NULL );
+	bool shapes = ( draw->flags & B3V_DRAW_PARTICLES ) != 0 &&
+				  ( draw->drawBoxFcn != NULL || draw->drawPointFcn != NULL || draw->drawSphereFcn != NULL ||
+					draw->drawCapsuleFcn != NULL );
 	bool contacts = ( draw->flags & B3V_DRAW_PARTICLE_CONTACTS ) != 0 && draw->drawPointFcn != NULL;
 	if ( shapes == false && contacts == false )
 	{
@@ -1180,9 +1265,8 @@ void b3vPhysics_Draw( const b3vPhysics* physics, const b3vDebugDraw* draw )
 			continue;
 		}
 
-		if ( shapes )
+		if ( shapes && DrawParticle( physics, particle, draw ) )
 		{
-			DrawParticle( physics, particle, draw );
 			primitives += 1;
 		}
 

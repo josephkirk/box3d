@@ -68,7 +68,7 @@ struct b3vTurbulence
 
 	// Absolute cell coordinate of cell (0, 0, 0).
 	int32_t origin[3];
-	int32_t voxelsPerCell;
+	int32_t occlusionPerCell;
 	float time;
 	int64_t byteCount;
 	bool allocated;
@@ -108,8 +108,8 @@ b3vTurbulenceDef b3vDefaultTurbulenceDef( void )
 	def.maxTimeStep = 1.0f / 30.0f;
 	def.solidThreshold = 0.5f;
 	def.injectionRate = 1.5f;
-	def.complexityLow = 0.02f;
-	def.complexityHigh = 0.12f;
+	def.complexityLow = 0.01f;
+	def.complexityHigh = 0.06f;
 	def.pressureMaskLow = 0.1f;
 	def.pressureMaskHigh = 0.5f;
 	def.minMaskWindSpeed = 0.5f;
@@ -149,6 +149,12 @@ static int32_t VoxelsPerCell( const b3vTurbulenceDef* def )
 		return 0;
 	}
 	return (int32_t)rounded;
+}
+
+static int32_t OcclusionPerCell( const b3vTurbulenceDef* def )
+{
+	float subH = b3vGeometry_GetOcclusionVoxelSize( def->geometry );
+	return b3vMaxInt( 1, (int32_t)lroundf( def->cellSize / subH ) );
 }
 
 static bool IsValidCellCount( int32_t count )
@@ -295,7 +301,7 @@ b3vTurbulence* b3vTurbulence_Create( const b3vTurbulenceDef* def )
 
 	t->def = *def;
 	t->byteCount = b3vComputeTurbulenceMemory( def );
-	t->voxelsPerCell = def->geometry != NULL ? VoxelsPerCell( def ) : 0;
+	t->occlusionPerCell = def->geometry != NULL ? OcclusionPerCell( def ) : 0;
 	t->cells[0] = def->cellCountX;
 	t->cells[1] = def->cellCountY;
 	t->cells[2] = def->cellCountZ;
@@ -780,6 +786,35 @@ static void Recenter( b3vTurbulence* t, b3Pos focus )
 
 // Masks, solids and injection
 
+static bool BlocksCell( const b3vGeometry* geometry, const int32_t base[3], int32_t k, int32_t count, float threshold )
+{
+	float required = threshold * (float)( k * k );
+	if ( count == 0 || (float)count < required )
+	{
+		return false;
+	}
+
+	for ( int32_t axis = 0; axis < 3; ++axis )
+	{
+		int32_t size[3] = { 1, 1, 1 };
+		size[axis] = k;
+		int32_t columns = 0;
+		for ( int32_t column = 0; column < k * k; ++column )
+		{
+			int32_t start[3] = { base[0], base[1], base[2] };
+			start[( axis + 1 ) % 3] += column % k;
+			start[( axis + 2 ) % 3] += column / k;
+			columns +=
+				b3vGeometry_CountOccludedPoints( geometry, start[0], start[1], start[2], size[0], size[1], size[2] ) > 0 ? 1 : 0;
+			if ( (float)columns >= required )
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void MaskCell( b3vTurbulence* t, int32_t cell )
 {
 	const b3vGeometry* geometry = t->def.geometry;
@@ -794,11 +829,12 @@ static void MaskCell( b3vTurbulence* t, int32_t cell )
 
 	if ( geometry != NULL )
 	{
-		int32_t k = t->voxelsPerCell;
-		int32_t count = b3vGeometry_CountOccludedPoints( geometry, ( t->origin[0] + index[0] ) * k,
-														 ( t->origin[1] + index[1] ) * k, ( t->origin[2] + index[2] ) * k, k, k, k );
+		int32_t k = t->occlusionPerCell;
+		const int32_t base[3] = { ( t->origin[0] + index[0] ) * k, ( t->origin[1] + index[1] ) * k,
+								  ( t->origin[2] + index[2] ) * k };
+		int32_t count = b3vGeometry_CountOccludedPoints( geometry, base[0], base[1], base[2], k, k, k );
 		occupied = (float)count / (float)( k * k * k );
-		solid = occupied >= t->def.solidThreshold;
+		solid = BlocksCell( geometry, base, k, count, t->def.solidThreshold );
 
 		int32_t candidates[B3V_CELL_COLLIDER_CANDIDATES];
 		int32_t total = b3vGeometry_QueryCollidersAtPoint( geometry, center, candidates, B3V_CELL_COLLIDER_CANDIDATES );

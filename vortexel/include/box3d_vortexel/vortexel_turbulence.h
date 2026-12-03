@@ -105,11 +105,9 @@ typedef struct b3vTurbulenceDef
 	float velocityDamping;
 	/// Larger steps are clamped. Default 1/30.
 	float maxTimeStep;
-	/// Occluded fraction at or above which a cell is solid. Default 0.5.
 	float solidThreshold;
 	/// Relaxation rate toward global wind (1/s). Default 1.5.
 	float injectionRate;
-	/// Terrain complexity mask smoothstep edges. Defaults 0.02, 0.12.
 	float complexityLow;
 	float complexityHigh;
 	/// Normalized pressure mask smoothstep edges. Defaults 0.1, 0.5.

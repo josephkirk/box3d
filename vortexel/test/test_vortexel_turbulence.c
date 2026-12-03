@@ -581,8 +581,7 @@ static int ProjectionTest( void )
 
 static int EnclosedCellTest( void )
 {
-	// The band of a closed box surface fills the 26 cells around the cell at the origin and leaves it empty.
-	b3AABB shell = { { -1.25f, -1.25f, -1.25f }, { 1.75f, 1.75f, 1.75f } };
+	b3AABB shell = { { -0.25f, -0.25f, -0.25f }, { 1.25f, 1.25f, 1.25f } };
 	TestBoxContext box = TestMakeBoxContext( shell );
 	b3vGeometry* geometry = BuildScene( 56, 56, 56, TestBoxProvider, &box );
 	VENSURE( geometry != NULL );
@@ -758,10 +757,9 @@ static int ColliderOverflowTest( void )
 	return 0;
 }
 
-// Wall across the +X wind. Its front faces upwind and its band fills the cells starting at x = 0.
 static TestWallContext ShelterWall( void )
 {
-	return TestMakeWallContext( Vec( -0.25f, 0.0f, 0.0f ), Vec( -1.0f, 0.0f, 0.0f ), 6.0f, 8.0f );
+	return TestMakeWallContext( Vec( 0.25f, 0.0f, 0.0f ), Vec( -1.0f, 0.0f, 0.0f ), 6.0f, 8.0f );
 }
 
 static b3vTurbulenceDef ShelterDef( const b3vGeometry* geometry )
@@ -834,6 +832,65 @@ static int WallShelterTest( void )
 
 	b3vTurbulence_Destroy( turbulence );
 	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
+static int CountSolidLayer( const b3vGeometry* geometry, int32_t axis, int32_t layer, int32_t* total )
+{
+	b3vTurbulenceDef def = SmallDef( 16, 16, 16 );
+	def.geometry = geometry;
+	b3vTurbulence* turbulence = b3vTurbulence_Create( &def );
+	if ( turbulence == NULL )
+	{
+		return -1;
+	}
+	Run( turbulence, b3Pos_zero, 1 );
+
+	b3vTurbulenceBufferView view = b3vTurbulence_GetBufferView( turbulence );
+	const int32_t origin[3] = { view.originCellX, view.originCellY, view.originCellZ };
+	int32_t inLayer = 0;
+	*total = 0;
+	for ( int32_t c = 0; c < 16 * 16 * 16; ++c )
+	{
+		const int32_t index[3] = { c % 16, ( c / 16 ) % 16, c / 256 };
+		if ( ( view.cellFlags[c] & B3V_CELL_SOLID ) != 0u )
+		{
+			*total += 1;
+			inLayer += origin[axis] + index[axis] == layer ? 1 : 0;
+		}
+	}
+	b3vTurbulence_Destroy( turbulence );
+	return inLayer;
+}
+
+static int ThinGeometrySolidTest( void )
+{
+	int32_t total = 0;
+
+	TestPlaneContext floorPlane = TestMakePlaneContext( Vec( 0.0f, 1.0f, 0.0f ), 0.125f );
+	b3vGeometry* geometry = BuildScene( 56, 56, 56, TestPlaneProvider, &floorPlane );
+	VENSURE( geometry != NULL );
+	VENSURE( b3vGeometry_GetOcclusionVoxelSize( geometry ) == 0.25f );
+	VENSURE( CountSolidLayer( geometry, 1, 0, &total ) == 16 * 16 );
+	VENSURE( total == 16 * 16 );
+	b3vGeometry_Destroy( geometry );
+
+	TestWallContext wall = TestMakeWallContext( Vec( 0.625f, 0.0f, 0.0f ), Vec( 1.0f, 0.0f, 0.0f ), 6.0f, 4.0f );
+	geometry = BuildScene( 56, 56, 56, TestWallProvider, &wall );
+	VENSURE( geometry != NULL );
+	VENSURE( CountSolidLayer( geometry, 0, 0, &total ) == 12 * 8 );
+	VENSURE( total == 12 * 8 );
+	b3vGeometry_Destroy( geometry );
+
+	TestWallContext pole = TestMakeWallContext( Vec( 0.625f, 0.0f, 0.625f ), Vec( 0.0f, 0.0f, 1.0f ), 0.005f, 4.0f );
+	geometry = BuildScene( 56, 56, 56, TestWallProvider, &pole );
+	VENSURE( geometry != NULL );
+	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.6f, 0.1f, 0.6f ) ) );
+	VENSURE( CountSolidLayer( geometry, 0, 0, &total ) == 0 );
+	VENSURE( total == 0 );
+	b3vGeometry_Destroy( geometry );
+
+	VENSURE( b3vGetByteCount() == 0 );
 	return 0;
 }
 
@@ -1450,6 +1507,7 @@ int VortexelTurbulenceTest( void )
 	VRUN_SUBTEST( SolidVelocityTest );
 	VRUN_SUBTEST( ColliderOverflowTest );
 	VRUN_SUBTEST( WallShelterTest );
+	VRUN_SUBTEST( ThinGeometrySolidTest );
 	VRUN_SUBTEST( DualMaskTest );
 	VRUN_SUBTEST( IndoorMaskTest );
 	VRUN_SUBTEST( RecenteringTest );

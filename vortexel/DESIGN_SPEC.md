@@ -60,7 +60,7 @@ Module graph (arrows point from a dependency to its consumer):
  [Bridge]  vortexel_box3d_bridge.c  (only code that touches b3World_/b3Body_/b3Shape_/b3Query*)
         |  triangles (b3vTriangleProviderFcn), colliders (b3vDynamicCollider[])
         v
- [Geometry]  short-range SDF (uint8, 8x8x8 blocks) + 1-bit Hi-Res Occlusion + dynamic colliders
+ [Geometry]  short-range SDF (uint8, 8x8x8 blocks) + 1-bit 2x2x2 Hi-Res Occlusion + dynamic colliders
         |                         \
         v                          \
  [Turbulence]  wind field +         \
@@ -79,7 +79,7 @@ Paraphrased numbers from the sources that this design keeps as defaults:
 | Coverage 224 m x 112 m x 224 m at 0.5 m voxels | `448 x 224 x 448` voxels, `64 x 32 x 64` blocks of `7^3` interior voxels |
 | Short-range SDF -2..+2 voxels in 1 byte | `uint8_t` codes, 63.5 codes per voxel, code 0 = unset |
 | Uniform single-level grid of 8x8x8 nodes, 7x7x7 interior + copied border | Section 9.2 exact mapping and halo copy pass |
-| 1-bit Hi-Res Occlusion | 64 bytes per block (`uint64_t[8]`, halo included) |
+| 1-bit Hi-Res Occlusion, 2x2x2 per voxel (25 cm at 0.5 m voxels) | 512 bytes per block (`uint64_t[64]`, `16^3` sub-voxels: `14^3` interior plus halo) |
 | Frame spreading: 1000 regions / 4000 triangles per frame, about 130 frames full build | `131072 / 1000 = 132` frames |
 | 4-way triangle subdivision, 8-byte packed refs | `b3vPackedTriRef` (Section 8.1) |
 | Emitters in an 80-byte record, Box/Sphere/Cone/Cylinder, uniform-grid lookup, CPU and GPU | `b3vWindEmitter` (Section 8.2) |
@@ -1235,9 +1235,12 @@ typedef struct b3vSystemStats
 #define B3V_BLOCK_SIZE 8
 #define B3V_BLOCK_SAMPLE_COUNT 512
 #define B3V_BLOCK_INTERIOR_COUNT 343
-#define B3V_BLOCK_OCCLUSION_WORDS 8
-/// Interior bits of one occlusion word (rows 0-6, columns 0-6).
-#define B3V_OCCLUSION_INTERIOR_MASK 0x007F7F7F7F7F7F7Full
+#define B3V_OCCLUSION_SUBDIV 2
+#define B3V_BLOCK_OCCLUSION_INTERIOR 14
+#define B3V_BLOCK_OCCLUSION_SIZE 16
+#define B3V_BLOCK_OCCLUSION_INTERIOR_COUNT 2744
+#define B3V_BLOCK_OCCLUSION_WORDS 64
+#define B3V_OCCLUSION_HALO_START 14
 /// Short-range SDF half band in voxels.
 #define B3V_SDF_BAND_VOXELS 2.0f
 /// Code for a sample that no triangle reached. Decodes to +band.
@@ -1280,7 +1283,7 @@ typedef struct b3vGeometryDef
 	int32_t subdivSampleThreshold;
 	/// Default 6, at most B3V_MAX_SUBDIV_DEPTH.
 	int32_t maxSubdivDepth;
-	/// A sample is occluded when its decoded distance in voxels is at most this. Default 0.25.
+	/// Validated but unused since occlusion is tested directly against triangles. Default 0.25.
 	float occlusionBias;
 	/// The window scrolls once the focus block drifts this many blocks from the window center. Default 2.
 	int32_t recenterBlocks;
@@ -1333,11 +1336,11 @@ typedef struct b3vGeometryBufferView
 {
 	/// Slot to pool index (or B3V_NULL_BLOCK). blockCountX * blockCountY * blockCountZ entries.
 	const int32_t* blockIndexTable;
-	/// Interior occupied-voxel count per slot (0-343).
+	/// Interior occluded sub-voxel count per slot (0-2744).
 	const uint16_t* blockOccupancy;
 	/// blockCapacity * 512 codes. Sample (lx, ly, lz) at (lz * 8 + ly) * 8 + lx.
 	const uint8_t* sdfPool;
-	/// blockCapacity * 8 words. Word lz, bit ly * 8 + lx.
+	/// blockCapacity * 64 words. Bit index (oz * 16 + oy) * 16 + ox, word index >> 6, bit index & 63.
 	const uint64_t* occlusionPool;
 	int32_t blockCountX;
 	int32_t blockCountY;
@@ -1395,24 +1398,27 @@ B3V_API float b3vGeometry_SampleSdf( const b3vGeometry* geometry, b3Vec3 localPo
 /// Loads the 8 corners of the cell containing localPosition. Returns cell->allocated.
 B3V_API bool b3vGeometry_SampleSdfCell( const b3vGeometry* geometry, b3Vec3 localPosition, b3vSdfCell* cell );
 
-/// Hi-Res Occlusion bit of an absolute grid point. Outside the window or unallocated is false.
+/// Edge length of one occlusion sub-voxel (voxelSize / 2).
+B3V_API float b3vGeometry_GetOcclusionVoxelSize( const b3vGeometry* geometry );
+
+/// Hi-Res Occlusion bit of an absolute sub-voxel. Outside the window or unallocated is false.
 B3V_API bool b3vGeometry_IsOccluded( const b3vGeometry* geometry, int32_t voxelX, int32_t voxelY, int32_t voxelZ );
 
-/// Occlusion of the grid point nearest to localPosition.
+/// Occlusion of the sub-voxel containing localPosition.
 B3V_API bool b3vGeometry_IsOccludedAt( const b3vGeometry* geometry, b3Vec3 localPosition );
 
-/// Occluded grid points in the half-open box [v, v + count) of absolute grid points.
+/// Occluded sub-voxels in the half-open box [v, v + count) of absolute sub-voxels.
 B3V_API int32_t b3vGeometry_CountOccludedPoints( const b3vGeometry* geometry, int32_t voxelX, int32_t voxelY,
 												 int32_t voxelZ, int32_t countX, int32_t countY, int32_t countZ );
 
-/// Interior occupancy (0-343) of an absolute block. Outside the window or unallocated is 0.
+/// Interior occupancy (0-2744) of an absolute block. Outside the window or unallocated is 0.
 B3V_API int32_t b3vGeometry_GetBlockOccupancy( const b3vGeometry* geometry, int32_t blockX, int32_t blockY,
 											   int32_t blockZ );
 
-/// Occupancy summed over the 3x3x3 blocks around the block containing localPosition, divided by 27 * 343.
+/// Occupancy summed over the 3x3x3 blocks around the block containing localPosition, divided by 27 * 2744.
 B3V_API float b3vGeometry_GetTerrainComplexity( const b3vGeometry* geometry, b3Vec3 localPosition );
 
-/// DDA ray cast against Hi-Res Occlusion. translation is the full ray; at most B3V_MAX_RAY_STEPS voxels.
+/// DDA ray cast against Hi-Res Occlusion. translation is the full ray; at most B3V_MAX_RAY_STEPS sub-voxels.
 B3V_API b3vRayHit b3vGeometry_Raycast( const b3vGeometry* geometry, b3Vec3 localOrigin, b3Vec3 translation );
 
 /// Signed distance from localPosition to a collider surface; normal points outward.
@@ -1460,6 +1466,17 @@ B3V_INLINE float b3vDecodeSdf( uint8_t code )
 B3V_INLINE int32_t b3vBlockSampleIndex( int32_t lx, int32_t ly, int32_t lz )
 {
 	return ( lz * B3V_BLOCK_SIZE + ly ) * B3V_BLOCK_SIZE + lx;
+}
+
+B3V_INLINE int32_t b3vBlockOcclusionBitIndex( int32_t ox, int32_t oy, int32_t oz )
+{
+	return ( oz * B3V_BLOCK_OCCLUSION_SIZE + oy ) * B3V_BLOCK_OCCLUSION_SIZE + ox;
+}
+
+B3V_INLINE uint32_t b3vBlockOcclusionRow( const uint64_t* words, int32_t oy, int32_t oz )
+{
+	int32_t bit = b3vBlockOcclusionBitIndex( 0, oy, oz );
+	return (uint32_t)( words[bit >> 6] >> ( bit & 63 ) ) & 0xFFFFu;
 }
 
 B3V_API b3vGeometryBufferView b3vGeometry_GetBufferView( const b3vGeometry* geometry );
@@ -1601,11 +1618,11 @@ typedef struct b3vTurbulenceDef
 	float velocityDamping;
 	/// Larger steps are clamped. Default 1/30.
 	float maxTimeStep;
-	/// Occluded fraction at or above which a cell is solid. Default 0.5.
+	/// Column coverage at or above which a cell is solid (Section 10.4). Default 0.5.
 	float solidThreshold;
 	/// Relaxation rate toward global wind (1/s). Default 1.5.
 	float injectionRate;
-	/// Terrain complexity mask smoothstep edges. Defaults 0.02, 0.12.
+	/// Terrain complexity mask smoothstep edges. Defaults 0.01, 0.06.
 	float complexityLow;
 	float complexityHigh;
 	/// Normalized pressure mask smoothstep edges. Defaults 0.1, 0.5.
@@ -2041,6 +2058,8 @@ typedef enum b3vParticleShapeType
 	b3v_particleLeafQuad = 4,
 	b3v_particleRock = 5,
 	b3v_particleCustom = 6,
+	b3v_particleSphere = 7,
+	b3v_particleCapsule = 8,
 	b3v_particleShapeTypeCount
 } b3vParticleShapeType;
 
@@ -2191,6 +2210,8 @@ B3V_API b3vParticleShape b3vMakeTriPrismShape( float radius, float halfHeight );
 B3V_API b3vParticleShape b3vMakeLeafQuadShape( float halfWidth, float halfLength, float halfThickness );
 /// Icosahedron with deterministic radial jitter in [0.75, 1] * radius.
 B3V_API b3vParticleShape b3vMakeRockShape( float radius, uint32_t seed );
+B3V_API b3vParticleShape b3vMakeSphereShape( float radius );
+B3V_API b3vParticleShape b3vMakeCapsuleShape( float radius, float halfHeight );
 
 /// Welds points closer than weldEps (first occurrence wins). Writes up to capacity points and
 /// returns the unique count, which may exceed capacity. Allocation-free and thread-safe; returns
@@ -2516,6 +2537,20 @@ GPU mirror (HLSL/GLSL `std430`): `float3 position; float radius; float4 rotation
 
 Every size and every offset in this table has a `B3V_STATIC_ASSERT` next to its struct definition (internal structs assert in `vortexel_internal.h`).
 
+`b3vParticleShape.type` values: Tetra 0, Box 1, Octahedron 2, TriPrism 3, LeafQuad 4, Rock 5, Custom 6, Sphere 7, Capsule 8. A sphere stores `vertexCount = 0`; a capsule stores its two segment endpoints as `vertexCount = 2`. Both keep the 236-byte layout.
+
+### 8.4 Hi-Res Occlusion pool (512 bytes per block)
+
+| Property | Value |
+|---|---|
+| sub-voxel size | `subH = h / 2` (0.25 m at `h = 0.5`) |
+| sub-voxels per block | `16^3 = 4096` bits in `uint64_t[64]` |
+| interior | local `o` in `[0, 13]^3`, 2744 bits |
+| halo | local 14 or 15 on any axis, copy of the `+x`, `+y`, `+z` neighbors |
+| bit index | `b = (oz * 16 + oy) * 16 + ox`: word `b >> 6`, bit `b & 63` |
+| 16-bit x row | `b3vBlockOcclusionRow(words, oy, oz)` |
+| cell of absolute sub-voxel `v` | `[v * subH, (v + 1) * subH)`, center `(v + 0.5) * subH` |
+
 ---
 
 ## 9. Geometry Module Algorithms
@@ -2534,12 +2569,13 @@ Every size and every offset in this table has a `B3V_STATIC_ASSERT` next to its 
 Owned arrays (all allocated in `b3vGeometry_Create`, sizes in Section 15):
 
 - `int32_t blockIndex[G]`: slot to pool index or `B3V_NULL_BLOCK`.
-- `uint16_t occupancy[G]`: interior occluded-voxel count of the slot's block.
-- `uint8_t sdfPool[C][512]`, `uint64_t occlusionPool[C][8]`, `b3vBlockMeta meta[C]`, `int32_t freeList[C]` (LIFO stack, initially `C-1 .. 0` so pool index 0 pops first).
+- `uint16_t occupancy[G]`: interior occluded sub-voxel count of the slot's block, `[0, 2744]`.
+- `uint8_t sdfPool[C][512]`, `uint64_t occlusionPool[C][64]`, `b3vBlockMeta meta[C]`, `int32_t freeList[C]` (LIFO stack, initially `C-1 .. 0` so pool index 0 pops first).
 - `int32_t regionQueue[G]` ring buffer of slots, plus `enqueuedBits` (bitset over slots).
 - `haloDirtyBits` (bitset over slots) and `int32_t haloWorklist[G]`.
 - `b3vTriangle staging[T]`, `b3vPackedTriRef rootRefs[T]`, `b3vFrameRegion frameRegions[R]`, `float rasterScratch[R][343][2]` (distance and alignment).
 - Continuation: `b3vActiveRegion active` (inside the module object) and `float activeRegionScratch[343][2]` (2,744 bytes), the scratch of the one region gathered across frames (Section 9.6).
+- Occlusion scratch: `uint64_t regionOcclusion[R][64]` and `uint64_t activeOcclusion[64]`, paired with `rasterScratch` and `activeRegionScratch` and following the same reset, resume and handoff rules.
 - Colliders: `b3vDynamicCollider colliders[K]`, `b3AABB colliderBounds[K]`, collider spatial hash.
 - Window: `int32_t windowMin[3]` (absolute block coordinate of the window minimum corner).
 
@@ -2565,7 +2601,11 @@ s = b3vFloorMod(B.x, Nb.x) + Nb.x * ( b3vFloorMod(B.y, Nb.y) + Nb.y * b3vFloorMo
 
 // sample index inside a block, lx, ly, lz in [0, 7]
 sampleIndex = (lz * 8 + ly) * 8 + lx
-occlusion bit: word lz, bit (ly * 8 + lx)
+
+// occlusion sub-voxel, subH = h / 2 (Section 8.4)
+v  = (int32_t)floorf(p / subH)              // sub-voxel containing p
+Bo = b3vFloorDiv(v, 14); o = v - 14 * Bo    // block and local sub-voxel in [0, 13]
+bit = (o.z * 16 + o.y) * 16 + o.x           // word bit >> 6, bit bit & 63
 ```
 
 Block `B` stores grid points `7B + l` for `l` in `[0, 7]^3`. Local `[0, 6]` is the interior owned by `B`; local index 7 on any axis is the halo and equals interior sample `l - 7e` of neighbor `B + e`, where `e = (lx == 7, ly == 7, lz == 7)` (each component 0 or 1). 169 of 512 samples are halo.
@@ -2597,7 +2637,7 @@ else:
 
 Only corners with `l + c == 7` on some axis can land outside `B`, so the fallback path returns `+2h` immediately, with no further lookups, when `l` is in `[0, 5]` on all three axes. In the allocated path, a halo sample whose neighbor is unallocated is 0, which equals what the fallback would read, so both paths give the same value for the same point. A query right across the boundary of an unallocated block and an allocated neighbor interpolates the neighbor's surface codes exactly as if the block were allocated. Weights and the corner order are the same in both paths.
 
-Budget impact: none. No extra blocks are allocated, `blockCapacity` and Section 15.1 are unchanged, and the fallback costs at most 7 extra slot lookups, only on the unallocated path. `b3vGeometry_SampleSdfCell` sets `allocated = true` when at least one corner came from an allocated block. When no corner does, `b3vGeometry_SampleSdf` returns `+2h` (+1.0 m) and `b3vGeometry_SampleSdfCell` returns all corners at `+2h`. Hi-Res Occlusion queries are per grid point and always resolve the owning block, so they need no fallback.
+Budget impact: none. No extra blocks are allocated, `blockCapacity` and Section 15.1 are unchanged, and the fallback costs at most 7 extra slot lookups, only on the unallocated path. `b3vGeometry_SampleSdfCell` sets `allocated = true` when at least one corner came from an allocated block. When no corner does, `b3vGeometry_SampleSdf` returns `+2h` (+1.0 m) and `b3vGeometry_SampleSdfCell` returns all corners at `+2h`. Hi-Res Occlusion queries are per sub-voxel and always resolve the owning block, so they need no fallback. A block with an occluded interior sub-voxel always has a sample within the SDF band (at most `1.73 h` away), so occlusion never needs a block that the SDF allocation rule would not create.
 
 ### 9.3 Short-range SDF quantization
 
@@ -2619,7 +2659,7 @@ decode(c) = (c - 128) * (1.0f / 63.5f)                             // c in 1..25
 
 Resolution: `1 / 63.5` voxel = 7.9 mm at `h = 0.5`. Round-trip error is at most `0.5 / 63.5` voxel inside the band. Interiors farther than 2 voxels from any triangle stay unset and read as outside; solid shapes are hollow beyond the band by design (Section 21, D3).
 
-Occlusion bit of a sample: `code != 0 && decode(code) <= occlusionBias` (default 0.25 voxel). Using the encoded value keeps SDF and occlusion consistent.
+Occlusion is not derived from SDF codes. Each interior sub-voxel is tested directly against the triangles during leaf rasterization (Section 9.7): it is occluded when the unsigned distance from its center to a triangle is at most `0.5 * subH * sqrt(3)`, the circumscribed radius of the sub-voxel (0.217 m at `h = 0.5`). The result is a surface shell: two surfaces 0.5 m apart stay separated by clear 25 cm sub-voxels, and deep solid interiors are not occluded. `b3vGeometryDef.occlusionBias` is still validated but no longer changes any output.
 
 ### 9.4 Window scrolling (`b3vGeometry_Step`, phase 1)
 
@@ -2751,6 +2791,7 @@ while stack not empty:
         push children in code order 3, 2, 1, 0 (so 0 pops first)
         continue
     RasterizeLeaf(tri, sample range)
+    MarkLeafOcclusion(tri)                                          // 14^3 sub-voxels of the region
 ```
 
 Triangles whose unexpanded axis-aligned extent is already `<= 2h` cannot shrink their `2h`-expanded sample box meaningfully by midpoint subdivision, so they stop cleanly without expanding into max-depth leaves.
@@ -2770,6 +2811,8 @@ if |signed| < |dist[j]| - 1e-5 or ( | |signed| - |dist[j]| | <= 1e-5 and alignme
     dist[j] = signed; align[j] = alignment
 ```
 
+`MarkLeafOcclusion` clips the sub-voxel range per axis to the triangle bounds expanded by `r = 0.5 * subH * sqrt(3)`, skips bits already set, rejects centers whose plane distance exceeds `r` (`dot(p - a, n)^2 > 1.001 * r^2 * |n|^2`), and sets the bit when `|p - ClosestPointOnTriangle(p)| <= r`. The occlusion scratch is cleared only for `FIRST_SLICE` regions; bits accumulate by OR, so the result does not depend on slicing.
+
 The alignment tie-break prefers the face-like candidate at shared edges and vertices, which fixes the sign flicker of naive closest-triangle signing. Processing order (root refs ascending, DFS order fixed) makes results independent of threading.
 
 ### 9.8 Commit (phase 4, serial in frame-region order)
@@ -2783,10 +2826,10 @@ for r in 0 .. regions-1:
         continue
     if blockIndex[s] == NULL:
         if freeList empty: stats.blockOverflows++; continue
-        blockIndex[s] = pop freeList; meta = {B, 0, 0}; fill all 512 codes with 0 and 8 words with 0
+        blockIndex[s] = pop freeList; meta = {B, 0, 0}; fill all 512 codes with 0 and 64 words with 0
     write interior codes: sdf[l] = (dist == FLT_MAX) ? 0 : encode(dist)
-    write interior occlusion bits from the codes (Section 9.3)
-    occupancy[s] = meta.occupiedCount = sum over lz in 0..6 of popcount(word[lz] & B3V_OCCLUSION_INTERIOR_MASK)
+    copy the 64 occlusion scratch words (halo bits are zero until phase 5)
+    occupancy[s] = meta.occupiedCount = popcount of the 64 words          // interior only, 0..2744
     markHaloDependents(B)   // sets haloDirty on slot(B) and slot(B - e), e in {0,1}^3 \ {0}, when in window
 // phase 4b: if handoff >= 0: copy rasterScratch[handoff] into activeRegionScratch (Section 9.6)
 ```
@@ -2803,16 +2846,18 @@ Hi-Res Occlusion bits in `B` are all clear.
 
 ### 9.9 Halo copy pass (phase 5, parallel over the halo worklist)
 
-Collect dirty slots with an allocated block into `haloWorklist` in ascending slot order, clear the bits, then run in parallel. Each block writes only its own halo and reads neighbor interiors, which are final after phase 4.
+Collect dirty slots with an allocated block into `haloWorklist` in ascending slot order and clear the bits. Each block writes only its own halo and reads neighbor interiors, which are final after phase 4. Occlusion halo bits share `uint64_t` words with interior bits that other blocks read, so the pass runs as 8 consecutive `b3vRunParallelFor` calls, one per parity color `(B.x & 1) | (B.y & 1) << 1 | (B.z & 1) << 2` of the absolute block coordinate. Two blocks of one color are never `+x`, `+y`, `+z` neighbors, so no word is read and written concurrently.
 
 ```
 for each halo sample l in [0,7]^3 with any component == 7:
     e = (lx == 7, ly == 7, lz == 7)
     N = B + e; ln = l - 7e                                         // ln is interior (0..6)
-    if N in window and blockIndex[slot(N)] != NULL:
-        sdf[B][l] = sdf[N][ln]; occBit[B][l] = occBit[N][ln]
-    else:
-        sdf[B][l] = 0 (unset); occBit[B][l] = 0
+    sdf[B][l] = (N in window and allocated) ? sdf[N][ln] : 0
+
+for each halo sub-voxel o in [0,15]^3 with any component >= 14:
+    e = (ox >= 14, oy >= 14, oz >= 14)
+    N = B + e; on = o - 14e                                        // halo 14, 15 map to neighbor 0, 1
+    occBit[B][o] = (N in window and allocated) ? occBit[N][on] : 0
 ```
 
 ### 9.10 Colliders
@@ -2830,11 +2875,14 @@ Signed distances (`b3vColliderSignedDistance`), with `q = b3InvRotateVector(rota
 
 ### 9.11 Hi-Res Occlusion queries and ray cast
 
-- `IsOccluded(v)`: block from `b3vFloorDiv(v, 7)`, local `v - 7B`, bit test; false outside the window or when unallocated.
-- `IsOccludedAt(p)`: `v = floor(p / h + 0.5)`.
-- `CountOccludedPoints(v0, n)`: loops `z, y, x` and sums `IsOccluded`. When `n` is `k^3` with small `k` (Turbulence calls it with `k = 2`), the loop is direct.
-- `GetTerrainComplexity(p)`: block `Bc` of `floor(p / h)`; sum `occupancy` over `Bc + {-1,0,1}^3` (zero outside the window), divided by `27 * 343`.
-- `Raycast`: Amanatides-Woo DDA over cells centered on grid points (cell `v` spans `[(v - 0.5)h, (v + 0.5)h)`). Start cell is `floor(origin / h + 0.5)`. If the start cell is occluded the hit is at fraction 0 with normal `-normalize(translation)`. Each step crosses the face with the smallest `tMax`; on entering an occluded cell, report `fraction = tEnter`, `point = origin + fraction * translation`, `normal = -sign(dir axis) * axis`. Stop at `fraction > 1` or after `B3V_MAX_RAY_STEPS` steps.
+All coordinates below are absolute sub-voxel coordinates with edge `subH = b3vGeometry_GetOcclusionVoxelSize() = h / 2`.
+
+- `IsOccluded(v)`: block from `b3vFloorDiv(v, 14)`, local `v - 14B`, bit test; false outside the window or when unallocated.
+- `IsOccludedAt(p)`: `v = floor(p / subH)`.
+- `CountOccludedPoints(v0, n)`: walks the overlapped blocks and sums popcounts of masked 16-bit rows; unallocated and empty blocks are skipped.
+- `GetBlockOccupancy(B)`: interior occluded sub-voxel count in `[0, 2744]`.
+- `GetTerrainComplexity(p)`: block `Bc` of `b3vFloorDiv(floor(p / h), 7)`; sum `occupancy` over `Bc + {-1,0,1}^3` (zero outside the window), divided by `27 * 2744`.
+- `Raycast`: Amanatides-Woo DDA over sub-voxel cells (cell `v` spans `[v * subH, (v + 1) * subH)`). Start cell is `floor(origin / subH)`. If the start cell is occluded the hit is at fraction 0 with normal `-normalize(translation)`. Each step crosses the face with the smallest `tMax`; on entering an occluded cell, report `fraction = tEnter`, `point = origin + fraction * translation`, `normal = -sign(dir axis) * axis`, and the sub-voxel coordinate. Stop at `fraction > 1` or after `B3V_MAX_RAY_STEPS` steps.
 
 ### 9.12 Manual local-build mode
 
@@ -2846,7 +2894,7 @@ Signed distances (`b3vColliderSignedDistance`), with `q = b3InvRotateVector(rota
 
 ### 10.1 Grid
 
-Cells: `Nc = cellCountX * cellCountY * cellCountZ` (default `64 x 32 x 64 = 131072` cells at 1 m, a 64 x 32 x 64 m box). Cell `(x, y, z)` with absolute cell coordinate `O + (x, y, z)` spans anchor-space `[(O + x) * hc, (O + x + 1) * hc)`; its center is `(O + x + 0.5) * hc`. Cell index `c(x, y, z) = x + Nx * (y + Ny * z)`. With Geometry present, `k = hc / h` is an integer, so every cell covers exactly the half-open block of grid points `[(O + x) * k, (O + x) * k + k)` per axis.
+Cells: `Nc = cellCountX * cellCountY * cellCountZ` (default `64 x 32 x 64 = 131072` cells at 1 m, a 64 x 32 x 64 m box). Cell `(x, y, z)` with absolute cell coordinate `O + (x, y, z)` spans anchor-space `[(O + x) * hc, (O + x + 1) * hc)`; its center is `(O + x + 0.5) * hc`. Cell index `c(x, y, z) = x + Nx * (y + Ny * z)`. With Geometry present, `hc / h` is an integer, so with `k = max(1, lround(hc / subH))` (4 at `hc = 1`, `h = 0.5`) every cell covers exactly the half-open block of occlusion sub-voxels `[(O + x) * k, (O + x) * k + k)` per axis (64 sub-voxels at the defaults).
 
 **Staggered MAC storage.** The simulated velocity lives on cell faces; pressure, divergence and all masks live at cell centers:
 
@@ -2914,9 +2962,10 @@ Copied faces are bit-exact (Section 18.2, T10).
 Per cell (parallel), with `c` the cell center:
 
 ```
-occ = geometry ? CountOccludedPoints(cell grid points, k^3) / k^3 : 0
-occlusion[cell] = (uint8)(occ * 255 + 0.5)
-solid = occ >= solidThreshold
+count = geometry ? CountOccludedPoints(cell sub-voxels, k^3) : 0
+occlusion[cell] = (uint8)(count / k^3 * 255 + 0.5)
+solid = exists axis a: columns_a >= solidThreshold * k^2    // columns_a: of the k^2 sub-voxel columns
+                                                            // along a, those with an occluded sub-voxel
 solidVelocity[cell] = (0, 0, 0)                          // terrain and fluid cells
 for each collider index from QueryCollidersAtPoint(c) with B3V_COLLIDER_OCCLUDES_WIND:
     if b3vColliderSignedDistance(collider, c) <= 0: solid = true; flags |= COLLIDER;
@@ -2935,9 +2984,11 @@ maskP = 1 - smoothstep(pressureMaskLow, pressureMaskHigh, pN)
 injectionWeight[cell] = solid ? 0 : maskT * maskP * (1 - indoorWeight(c))
 ```
 
+**Solid rule.** Occlusion is a thin surface shell, so a volume fraction would miss floors and walls. The cell is solid when a surface covers at least `solidThreshold` of its cross-section along some axis. Flat floors and walls about 0.25 m or thicker (and single triangle planes) mark the boundary cells they cross without marking the open cells next to them; a 0.01 m pole covers too few columns and stays open. A cell with fewer than `solidThreshold * k^2` occluded sub-voxels is rejected without scanning columns.
+
 **`solidVelocity` storage.** `b3Vec3 solidVelocity[N]` (12 bytes per cell, Section 15.2) is written exactly once per step, by this pass, and only at index `cell`. Every cell is written (zero unless a collider covers its center), so no stale value survives a recenter or a collider leaving. All later passes (advection 10.9, vorticity 10.10, boundary conditions 10.11, projection 10.12) only read it, and each of them is a separate `b3vRunParallelFor` call that starts after this pass completes, so the array is race-free. A neighbor `n` is treated as solid exactly when `cellFlags[n] & B3V_CELL_SOLID`, and its velocity is `solidVelocity[n]` (zero for terrain).
 
-`maskT` suppresses injection near cliff bases and crevices (dense occupancy). `maskP` suppresses injection where the previous solve produced high `|p|`: positive pressure in windward stagnation pockets and negative pressure in leeward suction eddies. Open areas get full injection, so global wind flows as waves while sheltered pockets keep their own eddies (automatic sheltering).
+The default edges `complexityLow = 0.01` and `complexityHigh = 0.06` are scaled for surface-shell occupancy: one flat surface through the 3x3x3 neighborhood gives roughly 0.05. `maskT` suppresses injection near cliff bases and crevices (dense occupancy). `maskP` uses the magnitude `|pressure|`, never the signed value, so it suppresses injection where the previous solve produced high `|p|`: positive pressure in windward stagnation pockets and negative pressure in leeward suction eddies. Open areas get full injection, so global wind flows as waves while sheltered pockets keep their own eddies (automatic sheltering).
 
 ### 10.5 Global wind injection
 
@@ -3195,7 +3246,7 @@ The flame-tilt wind reads `windAtNode[i]`, which was sampled for nodes already b
 
 ### 12.1 Shapes
 
-All builders center vertices on the vertex centroid. `circumRadius = max |v|`.
+All builders center vertices on the vertex centroid. For polyhedra `circumRadius = max |v|`.
 
 | Builder | Vertices (before centering) | inRadius |
 |---|---|---|
@@ -3206,8 +3257,19 @@ All builders center vertices on the vertex centroid. `circumRadius = max |v|`.
 | LeafQuad(hw, hl, ht) | `(+-hw, 0, +-hl)` | `ht` |
 | Rock(r, seed) | 12 icosahedron vertices scaled by `r * b3vRandomRange(rng, 0.75, 1)` with `rng = b3vMakeRandom(seed, 7)` | `0.75 * r * 0.7947` (icosahedron insphere ratio) |
 | Custom | welded points | override, or `0.75 * min(AABB half extents)` |
+| Sphere(R) | none (`vertexCount = 0`); `circumRadius = R` | `R` |
+| Capsule(r, hh) | segment endpoints `(0, -hh, 0)`, `(0, +hh, 0)`; `circumRadius = hh + r` | `r` |
 
 Unit-mass inverse inertia from the vertex AABB half extents `e` (solid box approximation): `I = (1/3) * (e.y^2 + e.z^2, e.x^2 + e.z^2, e.x^2 + e.y^2)`, `invInertia = 1 / max(I, 1e-6)` per axis. Leaves use `e.y = max(ht, 0.05 * max(hw, hl))` so the flat axis does not produce huge inverse inertia.
+
+Sphere and capsule use analytic unit-mass inertia instead. Sphere: `invInertia = 5 / (2 R^2)` on all axes. Capsule with `L = 2 hh`, cylinder mass `mc = L / (L + 4r/3)`, hemisphere mass `ms = 1 - mc`:
+
+```
+Iyy       = mc * r^2 / 2 + ms * 2 r^2 / 5
+Ixx = Izz = mc * (r^2 / 4 + L^2 / 12) + ms * (2 r^2 / 5 + L^2 / 4 + 3 L r / 8)
+```
+
+A shape is accepted by `b3vPhysics_AddShape` only when `vertexCount` matches its type: sphere 0, capsule 2, all others 1 to 16. `b3vPhysics_Draw` draws spheres with `drawSphereFcn` and capsules with `drawCapsuleFcn`; without them it falls back to `drawBoxFcn` (bounds padded by the radius) and then `drawPointFcn`.
 
 Welding (`b3vWeldVertices`): iterate points in order; keep a point if no kept point lies within `weldEps` (squared distance `<= weldEps^2`). O(n^2) is fine for small inputs. This handles DCC exports that duplicate positions per normal.
 
@@ -3286,6 +3348,16 @@ apply(P, r): v += P; w += Iw^-1 * cross(r, P)
 
 On near-face static contacts (multiple vertices near the support plane), extra damping of slow angular velocity and small normal rebound velocity allows settling at default `contactIterations = 2` without jitter.
 
+**Contact points by shape.** The vertex loop above runs over contact points `k` with lever arm `r`; the separation, impulse, friction and position correction formulas are the same for every shape (`R = inRadius * scale`):
+
+| Shape | Points | Lever arm `r` |
+|---|---|---|
+| Sphere | 1 | `-n * R` |
+| Capsule | 2 | `Rotate(q, scale * v_k) - n * R` |
+| All others | `vertexCount` | `Rotate(q, scale * v_k)` |
+
+Face settling needs at least 1 supporting point for a sphere, 2 for a capsule and 3 otherwise.
+
 **8-Corner Representative Normal** (`b3vComputeRepresentativeNormal`):
 
 ```
@@ -3304,7 +3376,7 @@ For each candidate from `QueryCollidersAtPoint(x)` with `B3V_COLLIDER_PUSHES_PAR
 ```
 dc = b3vColliderSignedDistance(col, x, &n); if dc - Rc > 0: continue
 c = x - n * dc
-same vertex loop as 12.5 with sep = dot(n, r) + dc and relative velocity
+same contact point loop as 12.5 (including sphere and capsule arms) with sep = dot(n, r) + dc and relative velocity
     u_rel = v + cross(w, r) - b3vColliderPointVelocity(col, x + r)
 restitution uses shape.restitution; position correction identical
 flags |= COLLIDER_CONTACT; if |delta v| > wakeImpulseThreshold: clear RESTING
@@ -3603,7 +3675,7 @@ All byte counts are exact allocation sizes for the default definitions. `b3vComp
 | haloDirtyBits | `G / 8` | 16,384 |
 | haloWorklist | `G * 4` | 524,288 |
 | sdfPool | `C * 512` | 16,777,216 |
-| occlusionPool | `C * 64` | 2,097,152 |
+| occlusionPool | `C * 512` | 16,777,216 |
 | blockMeta | `C * 16` | 524,288 |
 | freeList | `C * 4` | 131,072 |
 | staging triangles | `T * 36` | 589,824 |
@@ -3611,14 +3683,18 @@ All byte counts are exact allocation sizes for the default definitions. `b3vComp
 | frameRegions | `R * 16` | 16,000 |
 | rasterScratch | `R * 343 * 2 * 4` | 2,744,000 |
 | activeRegionScratch | `343 * 2 * 4` | 2,744 |
+| regionOcclusion | `R * 64 * 8` | 512,000 |
+| activeOcclusion | `64 * 8` | 512 |
 | colliders | `K * 80` | 81,920 |
 | colliderBounds | `K * 24` | 24,576 |
 | collider hash | `B 4096, E 8192, O 256` | 66,564 |
-| **Total** | | **25,054,204 (23.89 MiB)** |
+| **Total** | | **40,246,780 (38.38 MiB)** |
+
+The live default `b3vGetByteCount()` delta, including the 708-byte module object, is 40,247,488 bytes and equals `b3vComputeGeometryMemory`.
 
 **Block pool capacity.** The default `blockCapacity = 32768` covers 25% of the `G = 131072` window slots. This assumes sparse surface-shell occupancy. Only blocks whose own interior holds a sample within 2 voxels of a triangle are allocated; halo-only blocks never are (Section 9.8). Open air, deep solid interiors and blocks that are surface only through a neighbor's halo cost nothing. A 224 m x 224 m heightfield terrain touches roughly one to two block layers per column (`64 * 64 * 2 = 8192` blocks), so the default leaves about 4x margin for buildings, cliffs and overhangs.
 
-The pool dominates at 596 bytes per block (SDF 512 + occlusion 64 + meta 16 + free list 4). `blockCapacity` is configurable up to `floor((68,157,440 - 5,524,476) / 596) = 105,088` blocks (80% of all slots) within the 65 MiB Geometry limit; larger values make `b3vSystem_Create` fail its limit check. When the pool saturates, regions are dropped gracefully and counted in `stats.blockOverflows` (Section 9.8, G17).
+The pool dominates at 1044 bytes per block (SDF 512 + occlusion 512 + meta 16 + free list 4). `blockCapacity` is configurable up to `floor((68,157,440 - 6,037,696) / 1044) = 59,501` blocks (45% of all slots) within the 65 MiB Geometry limit; larger values make `b3vSystem_Create` fail its limit check. When the pool saturates, regions are dropped gracefully and counted in `stats.blockOverflows` (Section 9.8, G17).
 
 ### 15.2 Turbulence (limit 15 MiB)
 
@@ -3705,14 +3781,16 @@ The collider scratch exists only when a bridge exists (`worldId` non-null) and G
 
 | Module | Bytes | MiB | Limit |
 |---|---|---|---|
-| Geometry | 25,054,204 | 23.89 | 65 |
+| Geometry | 40,246,780 | 38.38 | 65 |
 | Turbulence | 10,552,328 | 10.06 | 15 |
 | Thermal | 4,759,564 | 4.54 | 5 |
 | Physics | 1,266,184 | 1.21 | 10 |
 | System + bridge | 147,792 | 0.14 | n/a |
-| **Total** | **41,780,072** | **39.84** | **< 100** |
+| **Total** | **56,972,648** | **54.33** | **< 100** |
 
-The default configuration uses 40% of the 100 MiB ceiling. Every limit is checked in `b3vSystem_Create` against `b3vComputeSystemMemory` before any allocation happens.
+Live default `b3vGetByteCount()` deltas (arrays plus module objects), measured by `DefaultMemoryBudgetTest` in `vortexel_test_main.c`: Geometry 40,247,488; Turbulence 10,553,152; Thermal 4,760,000; Physics 1,266,656; total 56,827,296 bytes (54.19 MiB). With `BOX3D_DOUBLE_PRECISION` the Turbulence module object is 32 bytes larger (10,553,184; total 56,827,328). The byte count returns to 0 after all four are destroyed.
+
+The default configuration uses about 54% of the 100 MiB ceiling. Every limit is checked in `b3vSystem_Create` against `b3vComputeSystemMemory` before any allocation happens.
 
 ---
 
@@ -3911,8 +3989,8 @@ Steps are called from one thread. Internally they fan out through `b3vRunParalle
 
 | Pass | Parallel unit | Writes | Reads |
 |---|---|---|---|
-| Geometry rasterize | frame region | `rasterScratch[r]`, or `activeRegionScratch` for the resumed active region | staging triangles |
-| Geometry halo | dirty slot | that block's halo | neighbor interiors |
+| Geometry rasterize | frame region | `rasterScratch[r]` and `regionOcclusion[r]`, or the active-region scratch pair for the resumed region | staging triangles |
+| Geometry halo (8 parity-colored passes) | dirty slot of one color | that block's halo | neighbor interiors |
 | Turbulence masks and solids | cell | `cellFlags[i]`, `occlusion[i]`, `solidVelocity[i]`, `injectionWeight[i]` | Geometry (const), last frame's `pressure` |
 | Turbulence injection, advection, damping, boundary conditions | face | own face (`uX/uY/uZ` or scratch) | face arrays and cell arrays written by earlier passes |
 | Turbulence vorticity A, A2, B | cell | `velocity[i]`, `vorticity[i]`, `vorticityMagnitude[i]` | faces, earlier cell passes |
@@ -3932,7 +4010,7 @@ All serial passes iterate in ascending index order.
 
 ## 18. Test Plan
 
-Test executable `vortexel_test` (Section 4.3). `vortexel_test_main.c` runs, with optional filter argument like Box3D: `VortexelGeometryTest`, `VortexelTurbulenceTest`, `VortexelThermalTest`, `VortexelPhysicsTest`, `VortexelIntegrationTest`. `vortexel_test_macros.h` copies the Box3D `RUN_TEST`, `RUN_SUBTEST`, `ENSURE`, `ENSURE_SMALL` pattern under `V`-prefixed names (`VRUN_TEST`, `VENSURE`, ...).
+Test executable `vortexel_test` (Section 4.3). `vortexel_test_main.c` runs `TestVortexelInternal`, `VortexelGeometryTest`, `VortexelTurbulenceTest`, `VortexelThermalTest`, `VortexelPhysicsTest` and `DefaultMemoryBudgetTest` (`VortexelIntegrationTest` joins with the bridge milestone). `vortexel_test_macros.h` copies the Box3D `RUN_TEST`, `RUN_SUBTEST`, `ENSURE`, `ENSURE_SMALL` pattern under `V`-prefixed names (`VRUN_TEST`, `VENSURE`, ...).
 
 `vortexel_test_helpers.{h,c}` provide:
 - `TestPlaneProvider`: `b3vTriangleProviderFcn` returning two large triangles for a plane `dot(n, p) = offset` clipped to the query box, plus `TestBoxProvider` (12 triangles of an axis-aligned box, outward winding), `TestWallProvider` and `TestManyTriangleProvider` (a fixed grid of small triangles with a settable count per region, a settable vertex offset and a settable revision, for G7). All implement the cursor contract of Section 7.2: `state[0]` is the next triangle ordinal, a call costs 1 unit of setup plus 1 unit per triangle examined, `sourceRevision` is the provider's revision (restart on mismatch), and calls whose budget is below 1 stall. They also record the largest `capacity`, `workSpent` and written count seen per call.
@@ -3949,19 +4027,20 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | G2 | TriRefDecode | depth-1 children vertices equal exact midpoints; sum of areas of all `4^d` leaves for `d = 3` equals parent area within `1e-5` relative; every leaf normal is parallel to the parent normal (same winding) |
 | G3 | SdfCodec | `encode(0) = 128`, `encode(-2) = 1`, `encode(2) = 255`, `encode(10) = 255`, `encode(NaN) = 0`, `decode(0) = 2`; round trip error `<= 0.5 / 63.5` on 1000 values |
 | G4 | BlockMapping | `b3vFloorDiv` / `b3vFloorMod` for negatives (`-1 -> -1, 6`; `-7 -> -1, 0`; `-8 -> -2, 6`); random grid points: `7B + l` reproduces `v`, `l` in `[0,6]`; trilinear corners in `[0,7]` |
-| G5 | PlaneBuild | plane `y = 10.25` from `TestPlaneProvider`; full build; `SampleSdf` at `y` offsets in `[-0.75, 0.75]` (narrow-band trilinear interior `+/-(band - 0.5h)`) within `0.01` m of the true distance, and exact band-edge trilinear blend at `+/-0.9` m; `+1.0` m far above; occlusion bit set for points at or below the plane within band, clear 1 m above; allocated block count equals the number of blocks the band touches |
-| G6 | HaloConsistency | after G5, every allocated block's halo samples equal neighbor interior samples or 0 when the neighbor is unallocated; occlusion halo likewise |
+| G5 | PlaneBuild | plane `y = 10.25` from `TestPlaneProvider`; full build; `SampleSdf` at `y` offsets in `[-0.75, 0.75]` (narrow-band trilinear interior `+/-(band - 0.5h)`) within `0.01` m of the true distance, and exact band-edge trilinear blend at `+/-0.9` m; `+1.0` m far above; only the two 25 cm sub-voxel layers that straddle the plane (40 and 41) are occluded, interior occupancy 392 per block, terrain complexity `9 * 392 / (27 * 2744)`; allocated block count equals the number of blocks the band touches |
+| G6 | HaloConsistency | after G5, every allocated block's halo samples equal neighbor interior samples or 0 when the neighbor is unallocated; the `16^3` occlusion halo likewise, and occupancy equals the interior popcount |
 | G7 | FrameSpreading | (a) `maxRegionsPerFrame = 100`: after one step `regionsProcessed <= 100`; frames to completion equal `ceil(queued / 100)`. (b) Triangle budget: `TestManyTriangleProvider` with 1000 triangles in one region and `maxTrianglesPerFrame = 300`: every step has `trianglesProcessed <= 300` and every provider call has `capacity <= 300`, including the first region of each frame; the region completes in 4 slices (`continuedSlices` grows by 3) with `truncatedRegions == 0`; the block keeps its previous state until the slice with `done`; the committed codes are bit-identical to a reference build with `maxTrianglesPerFrame = 4000`. (c) Work budget: `maxGatherWorkPerFrame = 120`, `maxTrianglesPerFrame = 4000`: every step has `gatherWork <= 120` and every call has `workSpent <= workBudget`; the build still completes with codes identical to the reference; a frame whose remaining work is 0 issues no call, and a stalled call leaves the region queued. (d) Same-count edit: after the first slice, the provider moves every triangle by `0.25 m` along `+y` and bumps its revision (same triangle count): `regionRestarts == 1`, the restart slice is `FIRST_SLICE`, and the final codes equal a reference build of the moved set, with no codes from the old set. (e) A scroll that moves the active block out of the window drops the region without a crash, leaked block or stale commit. (f) `maxTrianglesPerRegion = 500`: `truncatedRegions == 1` and exactly the first 500 triangles are rasterized. (g) Near-limit same-count restart: `maxTrianglesPerRegion = 500`, `maxTrianglesPerFrame = 499`, a 600-triangle region: the first slice stages 499 (`emitted = 499`, not done); the provider then bumps its revision with the same count; the next slice is detected as a restart before the cap, so it stages up to 499 triangles of the new set (not 1), `truncatedRegions` stays 0 on that slice, the region is not marked done by it, and the region later truncates exactly once at 500 triangles of the new set, with codes equal to a reference build of those 500 |
 | G8 | SubdivisionEquivalence | one large diagonal triangle rasterized with `maxSubdivDepth = 0` and `6`: every code differs by at most 1; fewer `samplesEvaluated` with subdivision |
 | G9 | ManualBuild | `autoBuild = false`: no blocks after 10 steps; `RequestBuild(box)` builds only blocks overlapping the box (plus band) |
 | G10 | Scrolling | move focus 20 m along +X: blocks leaving the window are freed (`allocatedBlocks` drops, free list consistent), new cells build, `SampleSdf` correct in the new window |
 | G11 | Colliders | `b3vColliderSignedDistance` for sphere/capsule/box at inside, surface and outside points against closed forms (`1e-5`); normals unit length; `QueryCollidersAtPoint` returns expected ascending indices; overflow counting |
-| G12 | Raycast | ray straight down onto the G5 plane hits within `h` of `y = 10.25`, normal `(0,1,0)`; ray parallel above misses; ray starting inside hits at fraction 0 |
-| G13 | Memory | `b3vComputeGeometryMemory(default) <= 65 MiB` and equals the `b3vGetByteCount` delta of create |
+| G12 | Raycast | ray straight down onto the G5 plane hits at the face of the occluded sub-voxel shell (down ray `y = 10.5`, sub-voxel y 41; up ray `y = 10.0`, sub-voxel y 40), normal `(0,1,0)`; ray parallel above misses; ray starting inside hits at fraction 0 |
+| G13 | Memory | `b3vComputeGeometryMemory(default) <= 65 MiB` and equals the `b3vGetByteCount` delta of create (40,247,488 bytes) |
 | G14 | Determinism | box + plane scene built with `TestSerialTasks` and `TestShuffledTasks(7)`: equal checksums of `sdfPool`, `occlusionPool`, `blockIndexTable`, `blockOccupancy` |
 | G16 | BoundaryFallback | `TestPlaneProvider` plane `x = 71.5 * h` (block 10 owns grid `x` 70..76; grid 70 is 1.5 voxels from the plane and grid 69 is 2.5 voxels away, so block 9 has no interior sample within the band): after the build block 9 is unallocated and block 10 is allocated; `SampleSdf` at grid `x = 69.5` returns `1.75 h` and at `x = 69.9` returns `1.55 h` (within `0.01` m), continuous with samples just inside block 10; `SampleSdfCell` there reports `allocated = true` with the `x = 70` corners at `1.5 h` and the `x = 69` corners at `+2h`; points in block 9 with local `x` in `[0, 5]` return `+2h`; a reference run adding a small triangle at `x = 64 h` (forces block 9 to be allocated, more than 2 voxels from grid 69) gives the same values at the boundary points within `1e-6` |
 | G17 | PoolSaturation | `blockCapacity = 64` with a plane `y = 10.25` touching more than 64 blocks: the build completes without assert or crash; `allocatedBlocks == 64`; `blockOverflows` equals the number of touched regions minus 64; the free list is empty and holds no duplicate index; `blockIndex` maps exactly 64 slots to distinct pool indices; every allocated block passes the G6 halo check; `b3vGetByteCount` is unchanged by stepping. Overflow reads (Section 9.8): (1) for an overflowed block whose `+x`, `+y` and `+z` neighbors are all unallocated, every interior and boundary point on the plane returns `+2h` and `SampleSdfCell` reports `allocated = false`; (2) for an overflowed block `B` whose `+x` neighbor is allocated (an outer-ring block next to the allocated core), points in cells with local `x` base in `[0, 5]` return `+2h` with `allocated = false`, while points in the boundary cell with local `x` base 6 return the trilinear blend of `+2` (the corners in `B`) and the neighbor's stored boundary codes (the corners in `B + (1,0,0)`), within `1e-6` of that formula, with `allocated = true`. A second `RequestFullBuild` leaves `allocatedBlocks`, the allocated slot set and their codes identical and adds the same overflow count again |
 | G15 | HeaderIsolation | the file includes `vortexel_geometry.h` first; `#if defined( B3V_TURBULENCE_HEADER ) || defined( B3V_THERMAL_HEADER ) || defined( B3V_PHYSICS_HEADER ) || defined( B3V_BRIDGE_HEADER )` then `#error` |
+| G18 | ThinFeature | two parallel walls 0.5 m apart (`x = 0.125 / 0.625` and `3.375 / 3.875`, across a block boundary): both walls are occluded and the sub-voxel corridor between them stays clear for point, count and ray queries (corridor gaps of 1 and 14 sub-voxels) |
 
 ### 18.2 `test_vortexel_turbulence.c` (`VortexelTurbulenceTest`)
 
@@ -3981,9 +4060,10 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | T10 | Recentering | `uX`, `uY`, `uZ` values of copied faces are bit-identical at the same world positions after a shift; newly exposed faces equal the fallback wind component |
 | T11 | FallbackMode | simulation disabled: open-area sample equals `globalWind * fallbackAttenuation`; occluded point gives 0; blend continuity: samples 1 cm apart across the blend band differ by less than 0.05 m/s |
 | T12 | BufferView | dimensions, pointers and emitter CSR consistent with queries |
-| T13 | Memory | default `<= 15 MiB`, equals create delta; disabled simulation allocates only the emitter and indoor arrays |
+| T13 | Memory | default `<= 15 MiB`, equals create delta (10,553,152 bytes); disabled simulation allocates only the emitter and indoor arrays |
 | T14 | Determinism | serial vs shuffled tasks: checksums of `uX`, `uY`, `uZ`, `velocity` and `pressure` after 60 steps match |
 | T15 | HeaderIsolation | no thermal, physics or bridge marker after including `vortexel_turbulence.h` |
+| T18 | ThinGeometrySolid | floor plane `y = 0.125`: 256 solid cells, all in layer `y = 0`; thin wall `x = 0.625`: exactly 96 solid cells; 0.01 m pole: none |
 
 ### 18.3 `test_vortexel_thermal.c` (`VortexelThermalTest`)
 
@@ -3999,7 +4079,7 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | H8 | Uphill | slope grid: uphill neighbors ignite earlier than downhill ones |
 | H9 | EventOverflow | event capacity 4 with 10 simultaneous ignitions: 4 events, `droppedCount == 6` |
 | H10 | QuerySphere | returns exact ascending indices |
-| H11 | Memory | default `<= 5 MiB`, equals create delta |
+| H11 | Memory | default `<= 5 MiB`, equals create delta (4,760,000 bytes) |
 | H12 | Determinism | serial vs shuffled: node buffer checksums equal after 600 steps |
 | H13 | OneHopPerStep | horizontal line of 6 nodes 1 m apart along `+x`, radius 0.5, `igniteTime = 1e-4` s, `burnDuration = 10` s, `spreadRate = 10`, dt 1/60 (one step of input from one burning link ignites a node); forced ignite of the node at `x = 0`: after step `k` (`k = 1 .. 5`) exactly the `k` nodes with the smallest `x` are Burning and the next node is still Idle or Heating. Three runs: `TestSerialTasks`, `TestShuffledTasks(7)`, and the nodes added in reverse order. Comparison is canonical: each run's node records are copied into canonical forward spatial order (ascending position `x`, then `y`, then `z`) through the permutation `canonical[i] = run index of the i-th node in that order`, and node-index fields and event node indices are mapped through the same permutation (events then sorted by step and canonical index). The canonical records are compared field by field (`state`, `heatAccum`, `burnElapsed`, `burnProgress`, `incomingDir`, `flameTilt`, flags) and the FNV-1a checksum is computed over the canonical array, never over the raw insertion-ordered buffer; all three checksums are equal. In this line at most one burning neighbor contributes at each ignition, so the link order, which differs between insertion orders, does not change any float sum |
 
@@ -4019,8 +4099,14 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | P10 | DynamicCollider | moving box collider sweeps resting pebbles: they gain velocity along the sweep and wake up |
 | P11 | WakeUp | resting leaf with fallback wind 0 stays resting; with 6 m/s wind gains angular speed above 5 rad/s and loses RESTING; a resting rock under the same wind stays resting |
 | P12 | Lifetime | particles with lifetime 1 s are removed after 61 steps; removal keeps remaining particles intact |
-| P13 | Memory | 10,000 particles `<= 10 MiB`, equals create delta |
+| P13 | Memory | 10,000 particles `<= 10 MiB`, equals create delta (1,266,656 bytes) |
 | P14 | Determinism | serial vs shuffled: particle buffer checksum equal after 300 steps |
+| P15 | RoundShapeBuilder | sphere and capsule type, vertices, radii, material and analytic inverse inertia; `AddShape` rejects wrong vertex counts |
+| P16 | RoundShapeDrop | sphere and tilted capsule dropped on the Geometry plane bounce, then rest at height `inRadius` with the capsule axis horizontal |
+| P17 | RoundShapeRolling | sliding sphere and capsule spin up until the contact point velocity is near zero, then come to rest |
+| P18 | RoundShapeCollider | both rest on a static box collider and are woken and pushed by a moving box |
+| P19 | RoundShapePair | sphere and capsule collide head-on through their inspheres and separate |
+| P20 | RoundShapeDraw | `drawSphereFcn` and `drawCapsuleFcn` receive scaled radii and endpoints; box fallback when they are `NULL` |
 
 ### 18.5 `test_vortexel_integration.c` (`VortexelIntegrationTest`)
 
@@ -4040,7 +4126,7 @@ Uses the Box3D public API to build worlds.
 
 ### 18.6 Precision builds
 
-CI configures twice: default, and `-DBOX3D_DOUBLE_PRECISION=ON`, both with `-DBOX3D_VORTEXEL=ON -DBOX3D_COMPILE_WARNING_AS_ERROR=ON`, on MSVC and on GCC or Clang. All five suites pass in all four combinations.
+CI configures twice: default, and `-DBOX3D_DOUBLE_PRECISION=ON`, both with `-DBOX3D_VORTEXEL=ON -DBOX3D_COMPILE_WARNING_AS_ERROR=ON`, on MSVC and on GCC or Clang. All suites pass in all four combinations.
 
 ### 18.7 Dependency hygiene
 

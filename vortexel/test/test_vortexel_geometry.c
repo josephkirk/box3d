@@ -146,12 +146,52 @@ static const uint64_t* BlockBits( b3vGeometryBufferView view, int32_t pool )
 	return view.occlusionPool + (size_t)pool * B3V_BLOCK_OCCLUSION_WORDS;
 }
 
-static int32_t OccupancyBit( b3vGeometryBufferView view, int32_t pool, int32_t lx, int32_t ly, int32_t lz )
+static int32_t OcclusionBit( b3vGeometryBufferView view, int32_t pool, int32_t ox, int32_t oy, int32_t oz )
 {
-	return (int32_t)( ( BlockBits( view, pool )[lz] >> ( ly * 8 + lx ) ) & 1u );
+	int32_t bit = ( oz * B3V_BLOCK_OCCLUSION_SIZE + oy ) * B3V_BLOCK_OCCLUSION_SIZE + ox;
+	return (int32_t)( ( BlockBits( view, pool )[bit >> 6] >> ( bit & 63 ) ) & 1u );
 }
 
-// Every halo sample equals the owning neighbor interior sample, or is unset when that neighbor is unallocated.
+static int32_t InteriorOccupancy( b3vGeometryBufferView view, int32_t pool )
+{
+	int32_t count = 0;
+	for ( int32_t oz = 0; oz < B3V_BLOCK_OCCLUSION_INTERIOR; ++oz )
+	{
+		for ( int32_t oy = 0; oy < B3V_BLOCK_OCCLUSION_INTERIOR; ++oy )
+		{
+			for ( int32_t ox = 0; ox < B3V_BLOCK_OCCLUSION_INTERIOR; ++ox )
+			{
+				count += OcclusionBit( view, pool, ox, oy, oz );
+			}
+		}
+	}
+	return count;
+}
+
+static bool OcclusionHaloMatches( b3vGeometryBufferView view, int32_t pool, int32_t bx, int32_t by, int32_t bz )
+{
+	for ( int32_t j = 0; j < 64 * B3V_BLOCK_OCCLUSION_WORDS; ++j )
+	{
+		int32_t ox = j & 15, oy = ( j >> 4 ) & 15, oz = j >> 8;
+		int32_t ex = ox >= B3V_OCCLUSION_HALO_START, ey = oy >= B3V_OCCLUSION_HALO_START, ez = oz >= B3V_OCCLUSION_HALO_START;
+		if ( ex + ey + ez == 0 )
+		{
+			continue;
+		}
+
+		int32_t other = PoolIndex( view, bx + ex, by + ey, bz + ez );
+		int32_t expected = other != B3V_NULL_BLOCK
+							   ? OcclusionBit( view, other, ox - 14 * ex, oy - 14 * ey, oz - 14 * ez )
+							   : 0;
+		if ( OcclusionBit( view, pool, ox, oy, oz ) != expected )
+		{
+			printf( "occlusion halo mismatch at block (%d, %d, %d) sub (%d, %d, %d)\n", bx, by, bz, ox, oy, oz );
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool HalosAreConsistent( const b3vGeometry* geometry )
 {
 	b3vGeometryBufferView view = b3vGeometry_GetBufferView( geometry );
@@ -165,6 +205,11 @@ static bool HalosAreConsistent( const b3vGeometry* geometry )
 
 		int32_t bx, by, bz;
 		SlotBlock( view, slot, &bx, &by, &bz );
+		if ( OcclusionHaloMatches( view, pool, bx, by, bz ) == false ||
+			 InteriorOccupancy( view, pool ) != (int32_t)view.blockOccupancy[slot] )
+		{
+			return false;
+		}
 		for ( int32_t j = 0; j < B3V_BLOCK_SAMPLE_COUNT; ++j )
 		{
 			int32_t lx = j & 7, ly = ( j >> 3 ) & 7, lz = j >> 6;
@@ -176,15 +221,12 @@ static bool HalosAreConsistent( const b3vGeometry* geometry )
 			int32_t ex = lx == 7, ey = ly == 7, ez = lz == 7;
 			int32_t other = PoolIndex( view, bx + ex, by + ey, bz + ez );
 			uint8_t code = 0;
-			int32_t bit = 0;
 			if ( other != B3V_NULL_BLOCK )
 			{
-				int32_t nx = lx - 7 * ex, ny = ly - 7 * ey, nz = lz - 7 * ez;
-				code = BlockCodes( view, other )[b3vBlockSampleIndex( nx, ny, nz )];
-				bit = OccupancyBit( view, other, nx, ny, nz );
+				code = BlockCodes( view, other )[b3vBlockSampleIndex( lx - 7 * ex, ly - 7 * ey, lz - 7 * ez )];
 			}
 
-			if ( BlockCodes( view, pool )[j] != code || OccupancyBit( view, pool, lx, ly, lz ) != bit )
+			if ( BlockCodes( view, pool )[j] != code )
 			{
 				printf( "halo mismatch at block (%d, %d, %d) sample (%d, %d, %d)\n", bx, by, bz, lx, ly, lz );
 				return false;
@@ -260,7 +302,7 @@ static bool SameBlocks( const b3vGeometry* a, const b3vGeometry* b, int32_t tole
 				return false;
 			}
 		}
-		if ( tolerance == 0 && ( memcmp( BlockBits( va, pa ), BlockBits( vb, pb ), 64 ) != 0 ||
+		if ( tolerance == 0 && ( memcmp( BlockBits( va, pa ), BlockBits( vb, pb ), B3V_BLOCK_OCCLUSION_WORDS * sizeof( uint64_t ) ) != 0 ||
 								 va.blockOccupancy[slot] != vb.blockOccupancy[slot] ) )
 		{
 			printf( "slot %d occlusion differs\n", slot );
@@ -481,6 +523,30 @@ static b3vGeometry* BuildPlaneGeometry( TestPlaneContext* plane )
 	return TestBuildGeometry( &def, 100 );
 }
 
+static int CountsMatchPointQueries( const b3vGeometry* geometry )
+{
+	b3vRandom random = b3vMakeRandom( 91u, 17u );
+	int32_t nonZero = 0;
+	for ( int32_t trial = 0; trial < 300; ++trial )
+	{
+		int32_t x = (int32_t)( b3vRandomU32( &random ) % 140u ) - 70;
+		int32_t y = (int32_t)( b3vRandomU32( &random ) % 40u ) + 20;
+		int32_t z = (int32_t)( b3vRandomU32( &random ) % 140u ) - 70;
+		int32_t nx = (int32_t)( b3vRandomU32( &random ) % 20u );
+		int32_t ny = (int32_t)( b3vRandomU32( &random ) % 20u );
+		int32_t nz = (int32_t)( b3vRandomU32( &random ) % 20u );
+		int32_t expected = 0;
+		for ( int32_t k = 0; k < nx * ny * nz; ++k )
+		{
+			expected += b3vGeometry_IsOccluded( geometry, x + k % nx, y + ( k / nx ) % ny, z + k / ( nx * ny ) ) ? 1 : 0;
+		}
+		VENSURE( b3vGeometry_CountOccludedPoints( geometry, x, y, z, nx, ny, nz ) == expected );
+		nonZero += expected > 0 ? 1 : 0;
+	}
+	VENSURE( nonZero > 20 );
+	return 0;
+}
+
 static int PlaneBuildTest( void )
 {
 	TestPlaneContext plane;
@@ -530,21 +596,24 @@ static int PlaneBuildTest( void )
 		VENSURE( cell.distances[k] == 1.0f );
 	}
 
-	// Grid y 19 and 20 are below the plane within the band.
-	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 19, 0 ) );
-	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 20, 0 ) );
-	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 21, 0 ) == false );
-	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 200, 0 ) == false );
-	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.0f, 10.0f, 0.0f ) ) );
+	VENSURE( b3vGeometry_GetOcclusionVoxelSize( geometry ) == 0.25f );
+	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 39, 0 ) == false );
+	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 40, 0 ) );
+	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 41, 0 ) );
+	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 42, 0 ) == false );
+	VENSURE( b3vGeometry_IsOccluded( geometry, 0, 400, 0 ) == false );
+	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.0f, 10.4f, 0.0f ) ) );
+	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.0f, 9.9f, 0.0f ) ) == false );
 	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.0f, PLANE_HEIGHT + 1.0f, 0.0f ) ) == false );
-	VENSURE( b3vGeometry_CountOccludedPoints( geometry, 0, 19, 0, 2, 4, 2 ) == 8 );
-	VENSURE( b3vGeometry_CountOccludedPoints( geometry, -3, 19, -3, 2, 1, 2 ) == 4 );
-	VENSURE( b3vGeometry_CountOccludedPoints( geometry, 0, 19, 0, 0, 4, 2 ) == 0 );
-	VENSURE( b3vGeometry_GetBlockOccupancy( geometry, 0, 2, 0 ) == 98 );
+	VENSURE( b3vGeometry_CountOccludedPoints( geometry, 0, 39, 0, 2, 4, 2 ) == 8 );
+	VENSURE( b3vGeometry_CountOccludedPoints( geometry, -3, 40, -3, 2, 1, 2 ) == 4 );
+	VENSURE( b3vGeometry_CountOccludedPoints( geometry, 0, 39, 0, 0, 4, 2 ) == 0 );
+	VENSURE( CountsMatchPointQueries( geometry ) == 0 );
+	VENSURE( b3vGeometry_GetBlockOccupancy( geometry, 0, 2, 0 ) == 392 );
 	VENSURE( b3vGeometry_GetBlockOccupancy( geometry, 0, 3, 0 ) == 0 );
 	VENSURE( b3vGeometry_GetBlockOccupancy( geometry, 100, 2, 0 ) == 0 );
 	float complexity = b3vGeometry_GetTerrainComplexity( geometry, Vec( 0.0f, 10.0f, 0.0f ) );
-	VENSURE_SMALL( complexity - ( 9.0f * 98.0f ) / ( 27.0f * 343.0f ), 1e-6f );
+	VENSURE_SMALL( complexity - ( 9.0f * 392.0f ) / ( 27.0f * 2744.0f ), 1e-6f );
 
 	// The band touches block layers y = 2 and y = 3 of the 8 x 8 columns.
 	b3vGeometryStats stats = b3vGeometry_GetStats( geometry );
@@ -1274,15 +1343,14 @@ static int RaycastTest( void )
 
 	b3vRayHit down = b3vGeometry_Raycast( geometry, Vec( 1.1f, 20.0f, 1.3f ), Vec( 0.0f, -20.0f, 0.0f ) );
 	VENSURE( down.hit );
-	VENSURE_SMALL( down.point.y - PLANE_HEIGHT, 0.5f );
+	VENSURE_SMALL( down.point.y - 10.5f, 1e-4f );
 	VENSURE( SameVec( down.normal, Vec( 0.0f, 1.0f, 0.0f ) ) );
-	VENSURE( down.voxelX == 2 && down.voxelY == 20 && down.voxelZ == 3 );
+	VENSURE( down.voxelX == 4 && down.voxelY == 41 && down.voxelZ == 5 );
 	VENSURE_SMALL( down.point.y - ( 20.0f - 20.0f * down.fraction ), 1e-4f );
 
-	// The lowest occluded layer is grid y 19, entered from below at its face y = 9.25.
 	b3vRayHit up = b3vGeometry_Raycast( geometry, Vec( 1.1f, 0.0f, 1.3f ), Vec( 0.0f, 20.0f, 0.0f ) );
-	VENSURE( up.hit && up.voxelY == 19 );
-	VENSURE_SMALL( up.point.y - 9.25f, 1e-4f );
+	VENSURE( up.hit && up.voxelY == 40 );
+	VENSURE_SMALL( up.point.y - 10.0f, 1e-4f );
 	VENSURE( SameVec( up.normal, Vec( 0.0f, -1.0f, 0.0f ) ) );
 
 	b3vRayHit parallel = b3vGeometry_Raycast( geometry, Vec( -10.0f, 12.0f, 0.3f ), Vec( 20.0f, 0.0f, 0.0f ) );
@@ -1299,11 +1367,58 @@ static int RaycastTest( void )
 	VENSURE_SMALL( inside.normal.x + 0.6f, 1e-6f );
 	VENSURE_SMALL( inside.normal.y - 0.8f, 1e-6f );
 
-	// Slanted ray: the entry point lies on the top face of the occluded layer.
 	b3vRayHit slant = b3vGeometry_Raycast( geometry, Vec( -5.07f, 14.0f, -2.02f ), Vec( 8.0f, -8.0f, 3.0f ) );
-	VENSURE( slant.hit && slant.voxelY == 20 );
-	VENSURE_SMALL( slant.point.y - 10.25f, 1e-4f );
+	VENSURE( slant.hit && slant.voxelY == 41 );
+	VENSURE_SMALL( slant.point.y - 10.5f, 1e-4f );
 	VENSURE( SameVec( slant.normal, Vec( 0.0f, 1.0f, 0.0f ) ) );
+
+	b3vGeometry_Destroy( geometry );
+	VENSURE( b3vGetByteCount() == 0 );
+	return 0;
+}
+
+static void AddWallAcrossX( ListContext* list, float x )
+{
+	AddQuad( list, Vec( x, -4.0f, -4.0f ), Vec( x, 4.0f, -4.0f ), Vec( x, 4.0f, 4.0f ), Vec( x, -4.0f, 4.0f ) );
+}
+
+static int CheckCorridor( const b3vGeometry* geometry, int32_t gap )
+{
+	float h = b3vGeometry_GetOcclusionVoxelSize( geometry );
+	VENSURE( b3vGeometry_CountOccludedPoints( geometry, gap - 1, -12, -12, 1, 24, 24 ) == 24 * 24 );
+	VENSURE( b3vGeometry_CountOccludedPoints( geometry, gap, -12, -12, 1, 24, 24 ) == 0 );
+	VENSURE( b3vGeometry_CountOccludedPoints( geometry, gap + 1, -12, -12, 1, 24, 24 ) == 24 * 24 );
+
+	float x = ( (float)gap + 0.5f ) * h;
+	b3vRayHit along = b3vGeometry_Raycast( geometry, Vec( x, -6.0f, 0.3f ), Vec( 0.0f, 12.0f, 0.0f ) );
+	VENSURE( along.hit == false );
+	b3vRayHit right = b3vGeometry_Raycast( geometry, Vec( x, 0.3f, 0.3f ), Vec( 2.0f, 0.0f, 0.0f ) );
+	VENSURE( right.hit && right.voxelX == gap + 1 );
+	VENSURE_SMALL( right.point.x - (float)( gap + 1 ) * h, 1e-5f );
+	b3vRayHit left = b3vGeometry_Raycast( geometry, Vec( x, 0.3f, 0.3f ), Vec( -2.0f, 0.0f, 0.0f ) );
+	VENSURE( left.hit && left.voxelX == gap - 1 );
+	VENSURE_SMALL( left.point.x - (float)gap * h, 1e-5f );
+	return 0;
+}
+
+static int ThinFeatureTest( void )
+{
+	static ListContext list;
+	list.count = 0;
+	AddWallAcrossX( &list, 0.125f );
+	AddWallAcrossX( &list, 0.625f );
+	AddWallAcrossX( &list, 3.375f );
+	AddWallAcrossX( &list, 3.875f );
+	b3vGeometryDef def = MakeDef( ListProvider, &list, 56, 56, 56, 512 );
+	b3vGeometry* geometry = TestBuildGeometry( &def, 10 );
+	VENSURE( geometry != NULL );
+
+	VENSURE( CheckCorridor( geometry, 1 ) == 0 );
+	VENSURE( CheckCorridor( geometry, 14 ) == 0 );
+	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.1f, 0.0f, 0.0f ) ) );
+	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.375f, 0.0f, 0.0f ) ) == false );
+	VENSURE( b3vGeometry_IsOccludedAt( geometry, Vec( 0.6f, 0.0f, 0.0f ) ) );
+	VENSURE( HalosAreConsistent( geometry ) );
 
 	b3vGeometry_Destroy( geometry );
 	VENSURE( b3vGetByteCount() == 0 );
@@ -1696,7 +1811,7 @@ static int OverflowReadCase( const b3vGeometry* geometry )
 			VENSURE( CheckUnallocatedRead( geometry, p ) == 0 );
 		}
 	}
-	VENSURE( b3vGeometry_IsOccluded( geometry, 7 * bx + 3, 19, 7 * bz + 3 ) == false );
+	VENSURE( b3vGeometry_IsOccluded( geometry, 14 * bx + 6, 40, 14 * bz + 6 ) == false );
 
 	// (2) The +x neighbor is allocated.
 	VENSURE( FindOverflowBlock( view, false, &bx, &bz ) );
@@ -1914,8 +2029,7 @@ static int DebugDrawTest( void )
 
 	VENSURE( DrawWith( geometry, B3V_DRAW_GEOMETRY_BLOCKS, 1000.0f, 100000 ).boxes == 128 );
 	VENSURE( DrawWith( geometry, B3V_DRAW_GEOMETRY_BLOCKS, 1000.0f, 10 ).boxes == 10 );
-	// 64 columns of blocks with 98 occupied voxels in the lower layer.
-	VENSURE( DrawWith( geometry, B3V_DRAW_OCCLUSION, 1000.0f, 100000 ).points == 64 * 98 );
+	VENSURE( DrawWith( geometry, B3V_DRAW_OCCLUSION, 1000.0f, 100000 ).points == 64 * 392 );
 	// Codes 120..136 are the samples within 1/8 voxel of the surface, which this plane does not have.
 	VENSURE( DrawWith( geometry, B3V_DRAW_SDF_SURFACE, 1000.0f, 100000 ).points == 0 );
 	DrawCounts near = DrawWith( geometry, B3V_DRAW_OCCLUSION, 2.0f, 100000 );
@@ -1967,6 +2081,7 @@ int VortexelGeometryTest( void )
 	VRUN_SUBTEST( ScrollingTest );			   // G10
 	VRUN_SUBTEST( CollidersTest );			   // G11
 	VRUN_SUBTEST( RaycastTest );			   // G12
+	VRUN_SUBTEST( ThinFeatureTest );
 	VRUN_SUBTEST( MemoryTest );				   // G13
 	VRUN_SUBTEST( DeterminismTest );		   // G14
 	VRUN_SUBTEST( HeaderIsolationTest );	   // G15

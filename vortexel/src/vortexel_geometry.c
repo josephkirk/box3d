@@ -8,13 +8,8 @@
 #include <float.h>
 #include <string.h>
 
-// Shared Geometry declarations. vortexel_geometry.c and vortexel_geometry_raster.c hold identical copies,
-// which must be edited together.
-
-// Distance and alignment of every interior sample of one region.
 #define B3V_SCRATCH_FLOATS ( 2 * B3V_BLOCK_INTERIOR_COUNT )
 
-// Block storage addressed by toroidal window slots.
 typedef struct b3vBlockGrid
 {
 	int32_t* blockIndex;
@@ -31,10 +26,8 @@ typedef struct b3vBlockGrid
 	int32_t blockCount[3];
 	int32_t windowMin[3];
 	float voxelSize;
-	float occlusionBias;
 } b3vBlockGrid;
 
-// Regions gathered in one step and the buffers that rasterize them.
 typedef struct b3vRasterFrame
 {
 	const b3vFrameRegion* regions;
@@ -42,10 +35,11 @@ typedef struct b3vRasterFrame
 	const b3vTriangle* staging;
 	float* regionScratch;
 	float* activeScratch;
+	uint64_t* regionOcclusion;
+	uint64_t* activeOcclusion;
 	int32_t regionCount;
 	int32_t sampleThreshold;
 	int32_t maxDepth;
-	// Results of the rasterization pass.
 	int64_t samples;
 	int32_t leaves;
 } b3vRasterFrame;
@@ -57,8 +51,6 @@ void b3vBlockGrid_MarkHaloDependents( b3vBlockGrid* grid, int32_t blockX, int32_
 void b3vBlockGrid_Rasterize( const b3vBlockGrid* grid, b3vRasterFrame* frame, const b3vTaskSystem* taskSystem );
 int32_t b3vBlockGrid_Commit( b3vBlockGrid* grid, const b3vRasterFrame* frame );
 void b3vBlockGrid_UpdateHalos( b3vBlockGrid* grid, const b3vTaskSystem* taskSystem );
-
-// End of the shared declarations.
 
 // Keeps slot indices and per slot byte counts far from integer limits.
 #define MAX_SLOTS ( 1 << 28 )
@@ -83,12 +75,13 @@ struct b3vGeometry
 	int32_t focusBlock[3];
 	bool started;
 
-	// Gather and rasterization buffers.
 	b3vTriangle* staging;
 	b3vPackedTriRef* rootRefs;
 	b3vFrameRegion* frameRegions;
 	float* regionScratch;
 	float* activeScratch;
+	uint64_t* regionOcclusion;
+	uint64_t* activeOcclusion;
 	b3vActiveRegion active;
 
 	b3vDynamicCollider* colliders;
@@ -211,6 +204,8 @@ typedef enum GeometryArray
 	arrayFrameRegions,
 	arrayRegionScratch,
 	arrayActiveScratch,
+	arrayRegionOcclusion,
+	arrayActiveOcclusion,
 	arrayColliders,
 	arrayColliderBounds,
 	arrayCount
@@ -241,6 +236,8 @@ static void ComputeArraySizes( const b3vGeometryDef* def, int64_t sizes[arrayCou
 	sizes[arrayFrameRegions] = regions * (int64_t)sizeof( b3vFrameRegion );
 	sizes[arrayRegionScratch] = regions * scratchBytes;
 	sizes[arrayActiveScratch] = scratchBytes;
+	sizes[arrayRegionOcclusion] = regions * B3V_BLOCK_OCCLUSION_WORDS * (int64_t)sizeof( uint64_t );
+	sizes[arrayActiveOcclusion] = B3V_BLOCK_OCCLUSION_WORDS * (int64_t)sizeof( uint64_t );
 	sizes[arrayColliders] = colliders * (int64_t)sizeof( b3vDynamicCollider );
 	sizes[arrayColliderBounds] = colliders * (int64_t)sizeof( b3AABB );
 }
@@ -336,7 +333,6 @@ b3vGeometry* b3vGeometry_Create( const b3vGeometryDef* def )
 	grid->blockCount[1] = def->voxelCountY / B3V_BLOCK_INTERIOR;
 	grid->blockCount[2] = def->voxelCountZ / B3V_BLOCK_INTERIOR;
 	grid->voxelSize = def->voxelSize;
-	grid->occlusionBias = def->occlusionBias;
 	// Until the first step the window is centered on the anchor.
 	for ( int32_t axis = 0; axis < 3; ++axis )
 	{
@@ -362,6 +358,8 @@ b3vGeometry* b3vGeometry_Create( const b3vGeometryDef* def )
 	geometry->frameRegions = (b3vFrameRegion*)AllocArray( sizes[arrayFrameRegions], &ok );
 	geometry->regionScratch = (float*)AllocArray( sizes[arrayRegionScratch], &ok );
 	geometry->activeScratch = (float*)AllocArray( sizes[arrayActiveScratch], &ok );
+	geometry->regionOcclusion = (uint64_t*)AllocArray( sizes[arrayRegionOcclusion], &ok );
+	geometry->activeOcclusion = (uint64_t*)AllocArray( sizes[arrayActiveOcclusion], &ok );
 	geometry->colliders = (b3vDynamicCollider*)AllocArray( sizes[arrayColliders], &ok );
 	geometry->colliderBounds = (b3AABB*)AllocArray( sizes[arrayColliderBounds], &ok );
 	ok = ok && b3vSpatialHash_Create( &geometry->colliderHash, def->colliderCellSize, def->colliderBucketCount,
@@ -405,6 +403,8 @@ void b3vGeometry_Destroy( b3vGeometry* geometry )
 	b3vFree( geometry->frameRegions, (size_t)sizes[arrayFrameRegions] );
 	b3vFree( geometry->regionScratch, (size_t)sizes[arrayRegionScratch] );
 	b3vFree( geometry->activeScratch, (size_t)sizes[arrayActiveScratch] );
+	b3vFree( geometry->regionOcclusion, (size_t)sizes[arrayRegionOcclusion] );
+	b3vFree( geometry->activeOcclusion, (size_t)sizes[arrayActiveOcclusion] );
 	b3vFree( geometry->colliders, (size_t)sizes[arrayColliders] );
 	b3vFree( geometry->colliderBounds, (size_t)sizes[arrayColliderBounds] );
 	b3vSpatialHash_Destroy( &geometry->colliderHash );
@@ -783,17 +783,20 @@ void b3vGeometry_Step( b3vGeometry* geometry, b3Pos focus )
 	frame.staging = geometry->staging;
 	frame.regionScratch = geometry->regionScratch;
 	frame.activeScratch = geometry->activeScratch;
+	frame.regionOcclusion = geometry->regionOcclusion;
+	frame.activeOcclusion = geometry->activeOcclusion;
 	frame.regionCount = state.regions;
 	frame.sampleThreshold = geometry->def.subdivSampleThreshold;
 	frame.maxDepth = geometry->def.maxSubdivDepth;
 	b3vBlockGrid_Rasterize( &geometry->grid, &frame, &geometry->def.taskSystem );
 	int32_t overflows = b3vBlockGrid_Commit( &geometry->grid, &frame );
 
-	// Region 0 is committed by now, so the active scratch is free to receive the continuing region.
 	if ( handoff >= 0 )
 	{
 		memcpy( geometry->activeScratch, geometry->regionScratch + (size_t)handoff * B3V_SCRATCH_FLOATS,
 				B3V_SCRATCH_FLOATS * sizeof( float ) );
+		memcpy( geometry->activeOcclusion, geometry->regionOcclusion + (size_t)handoff * B3V_BLOCK_OCCLUSION_WORDS,
+				B3V_BLOCK_OCCLUSION_WORDS * sizeof( uint64_t ) );
 	}
 
 	b3vBlockGrid_UpdateHalos( &geometry->grid, &geometry->def.taskSystem );
@@ -1246,6 +1249,22 @@ float b3vGeometry_SampleSdf( const b3vGeometry* geometry, b3Vec3 localPosition )
 
 // Hi-Res Occlusion queries
 
+float b3vGeometry_GetOcclusionVoxelSize( const b3vGeometry* geometry )
+{
+	return geometry != NULL ? geometry->grid.voxelSize / (float)B3V_OCCLUSION_SUBDIV : 0.0f;
+}
+
+static const uint64_t* FindOcclusionWords( const b3vGeometry* geometry, int32_t blockX, int32_t blockY, int32_t blockZ )
+{
+	const b3vBlockGrid* grid = &geometry->grid;
+	int32_t slot = b3vBlockGrid_Slot( grid, blockX, blockY, blockZ );
+	if ( slot < 0 || grid->blockIndex[slot] == B3V_NULL_BLOCK || grid->occupancy[slot] == 0u )
+	{
+		return NULL;
+	}
+	return grid->occlusionPool + (size_t)grid->blockIndex[slot] * B3V_BLOCK_OCCLUSION_WORDS;
+}
+
 bool b3vGeometry_IsOccluded( const b3vGeometry* geometry, int32_t voxelX, int32_t voxelY, int32_t voxelZ )
 {
 	if ( geometry == NULL )
@@ -1253,19 +1272,17 @@ bool b3vGeometry_IsOccluded( const b3vGeometry* geometry, int32_t voxelX, int32_
 		return false;
 	}
 
-	const b3vBlockGrid* grid = &geometry->grid;
-	int32_t slot = b3vBlockGrid_Slot( grid, b3vFloorDiv( voxelX, B3V_BLOCK_INTERIOR ), b3vFloorDiv( voxelY, B3V_BLOCK_INTERIOR ),
-									  b3vFloorDiv( voxelZ, B3V_BLOCK_INTERIOR ) );
-	if ( slot < 0 || grid->blockIndex[slot] == B3V_NULL_BLOCK )
+	const uint64_t* words = FindOcclusionWords( geometry, b3vFloorDiv( voxelX, B3V_BLOCK_OCCLUSION_INTERIOR ),
+												b3vFloorDiv( voxelY, B3V_BLOCK_OCCLUSION_INTERIOR ),
+												b3vFloorDiv( voxelZ, B3V_BLOCK_OCCLUSION_INTERIOR ) );
+	if ( words == NULL )
 	{
 		return false;
 	}
 
-	int32_t lx = b3vFloorMod( voxelX, B3V_BLOCK_INTERIOR );
-	int32_t ly = b3vFloorMod( voxelY, B3V_BLOCK_INTERIOR );
-	int32_t lz = b3vFloorMod( voxelZ, B3V_BLOCK_INTERIOR );
-	uint64_t word = grid->occlusionPool[(size_t)grid->blockIndex[slot] * B3V_BLOCK_OCCLUSION_WORDS + (size_t)lz];
-	return ( ( word >> ( ly * 8 + lx ) ) & 1u ) != 0u;
+	uint32_t row = b3vBlockOcclusionRow( words, b3vFloorMod( voxelY, B3V_BLOCK_OCCLUSION_INTERIOR ),
+										 b3vFloorMod( voxelZ, B3V_BLOCK_OCCLUSION_INTERIOR ) );
+	return ( ( row >> b3vFloorMod( voxelX, B3V_BLOCK_OCCLUSION_INTERIOR ) ) & 1u ) != 0u;
 }
 
 bool b3vGeometry_IsOccludedAt( const b3vGeometry* geometry, b3Vec3 localPosition )
@@ -1275,25 +1292,75 @@ bool b3vGeometry_IsOccludedAt( const b3vGeometry* geometry, b3Vec3 localPosition
 		return false;
 	}
 
-	float h = geometry->grid.voxelSize;
+	float subH = b3vGeometry_GetOcclusionVoxelSize( geometry );
 	int32_t x, y, z;
-	bool valid = GridCoordinate( localPosition.x / h + 0.5f, &x );
-	valid = GridCoordinate( localPosition.y / h + 0.5f, &y ) && valid;
-	valid = GridCoordinate( localPosition.z / h + 0.5f, &z ) && valid;
+	bool valid = GridCoordinate( localPosition.x / subH, &x );
+	valid = GridCoordinate( localPosition.y / subH, &y ) && valid;
+	valid = GridCoordinate( localPosition.z / subH, &z ) && valid;
 	return valid && b3vGeometry_IsOccluded( geometry, x, y, z );
+}
+
+typedef struct LocalSpan
+{
+	int32_t lower;
+	int32_t upper;
+} LocalSpan;
+
+static LocalSpan ClipToBlock( int32_t first, int32_t count, int32_t block )
+{
+	int64_t origin = (int64_t)block * B3V_BLOCK_OCCLUSION_INTERIOR;
+	int64_t lower = (int64_t)first - origin;
+	int64_t upper = lower + count;
+	LocalSpan span;
+	span.lower = lower > 0 ? (int32_t)lower : 0;
+	span.upper = upper < B3V_BLOCK_OCCLUSION_INTERIOR ? (int32_t)upper : B3V_BLOCK_OCCLUSION_INTERIOR;
+	return span;
+}
+
+static int32_t CountBlockPoints( const uint64_t* words, LocalSpan x, LocalSpan y, LocalSpan z )
+{
+	uint32_t mask = ( ( 1u << ( x.upper - x.lower ) ) - 1u ) << x.lower;
+	int32_t count = 0;
+	for ( int32_t oz = z.lower; oz < z.upper; ++oz )
+	{
+		for ( int32_t oy = y.lower; oy < y.upper; ++oy )
+		{
+			count += b3vPopCount64( b3vBlockOcclusionRow( words, oy, oz ) & mask );
+		}
+	}
+	return count;
 }
 
 int32_t b3vGeometry_CountOccludedPoints( const b3vGeometry* geometry, int32_t voxelX, int32_t voxelY, int32_t voxelZ,
 										 int32_t countX, int32_t countY, int32_t countZ )
 {
-	int32_t occluded = 0;
-	for ( int32_t z = 0; z < countZ; ++z )
+	if ( geometry == NULL || countX <= 0 || countY <= 0 || countZ <= 0 )
 	{
-		for ( int32_t y = 0; y < countY; ++y )
+		return 0;
+	}
+
+	const int32_t first[3] = { voxelX, voxelY, voxelZ };
+	const int32_t count[3] = { countX, countY, countZ };
+	int32_t lower[3], upper[3];
+	for ( int32_t axis = 0; axis < 3; ++axis )
+	{
+		lower[axis] = b3vFloorDiv( first[axis], B3V_BLOCK_OCCLUSION_INTERIOR );
+		upper[axis] = b3vFloorDiv( first[axis] + ( count[axis] - 1 ), B3V_BLOCK_OCCLUSION_INTERIOR );
+	}
+
+	int32_t occluded = 0;
+	for ( int32_t bz = lower[2]; bz <= upper[2]; ++bz )
+	{
+		for ( int32_t by = lower[1]; by <= upper[1]; ++by )
 		{
-			for ( int32_t x = 0; x < countX; ++x )
+			for ( int32_t bx = lower[0]; bx <= upper[0]; ++bx )
 			{
-				occluded += b3vGeometry_IsOccluded( geometry, voxelX + x, voxelY + y, voxelZ + z ) ? 1 : 0;
+				const uint64_t* words = FindOcclusionWords( geometry, bx, by, bz );
+				if ( words != NULL )
+				{
+					occluded += CountBlockPoints( words, ClipToBlock( voxelX, countX, bx ), ClipToBlock( voxelY, countY, by ),
+												  ClipToBlock( voxelZ, countZ, bz ) );
+				}
 			}
 		}
 	}
@@ -1341,10 +1408,9 @@ float b3vGeometry_GetTerrainComplexity( const b3vGeometry* geometry, b3Vec3 loca
 			}
 		}
 	}
-	return (float)sum / (float)( 27 * B3V_BLOCK_INTERIOR_COUNT );
+	return (float)sum / (float)( 27 * B3V_BLOCK_OCCLUSION_INTERIOR_COUNT );
 }
 
-// Amanatides-Woo traversal over voxel cells centered on grid points.
 b3vRayHit b3vGeometry_Raycast( const b3vGeometry* geometry, b3Vec3 localOrigin, b3Vec3 translation )
 {
 	b3vRayHit result;
@@ -1354,9 +1420,9 @@ b3vRayHit b3vGeometry_Raycast( const b3vGeometry* geometry, b3Vec3 localOrigin, 
 		return result;
 	}
 
-	float h = geometry->grid.voxelSize;
-	const float origin[3] = { localOrigin.x / h + 0.5f, localOrigin.y / h + 0.5f, localOrigin.z / h + 0.5f };
-	const float direction[3] = { translation.x / h, translation.y / h, translation.z / h };
+	float subH = b3vGeometry_GetOcclusionVoxelSize( geometry );
+	const float origin[3] = { localOrigin.x / subH, localOrigin.y / subH, localOrigin.z / subH };
+	const float direction[3] = { translation.x / subH, translation.y / subH, translation.z / subH };
 	int32_t voxel[3];
 	int32_t step[3];
 	float tMax[3];
@@ -1395,7 +1461,6 @@ b3vRayHit b3vGeometry_Raycast( const b3vGeometry* geometry, b3Vec3 localOrigin, 
 			return result;
 		}
 
-		// Cross the nearest face. Ties favor x, then y.
 		int32_t axis = tMax[0] <= tMax[1] ? ( tMax[0] <= tMax[2] ? 0 : 2 ) : ( tMax[1] <= tMax[2] ? 1 : 2 );
 		fraction = tMax[axis];
 		if ( step[axis] == 0 || !( fraction <= 1.0f ) )
@@ -1510,37 +1575,62 @@ static void DrawBlockBox( DrawState* state, float h, const int32_t block[3], uin
 	}
 }
 
-// Surface points are the interior samples within an eighth of a voxel of the surface (codes 120 to 136).
+static void DrawSurfacePoints( DrawState* state, const b3vBlockGrid* grid, int32_t pool, const int32_t block[3] )
+{
+	float h = grid->voxelSize;
+	const uint8_t* codes = grid->sdfPool + (size_t)pool * B3V_BLOCK_SAMPLE_COUNT;
+	for ( int32_t j = 0; j < B3V_BLOCK_INTERIOR_COUNT; ++j )
+	{
+		int32_t lx = j % 7, ly = ( j / 7 ) % 7, lz = j / 49;
+		uint8_t code = codes[b3vBlockSampleIndex( lx, ly, lz )];
+		if ( code < 120u || code > 136u )
+		{
+			continue;
+		}
+
+		b3Vec3 p = { (float)( block[0] * 7 + lx ) * h, (float)( block[1] * 7 + ly ) * h, (float)( block[2] * 7 + lz ) * h };
+		if ( TakePrimitive( state, p, 0.0f ) )
+		{
+			state->draw->drawPointFcn( b3vToWorld( state->anchor, p ), 4.0f, COLOR_SURFACE, state->draw->context );
+		}
+	}
+}
+
+static void DrawOcclusionPoints( DrawState* state, const b3vBlockGrid* grid, int32_t pool, const int32_t block[3] )
+{
+	float subH = grid->voxelSize / (float)B3V_OCCLUSION_SUBDIV;
+	const uint64_t* words = grid->occlusionPool + (size_t)pool * B3V_BLOCK_OCCLUSION_WORDS;
+	for ( int32_t j = 0; j < B3V_BLOCK_OCCLUSION_INTERIOR_COUNT; ++j )
+	{
+		int32_t ox = j % 14, oy = ( j / 14 ) % 14, oz = j / 196;
+		if ( ( ( b3vBlockOcclusionRow( words, oy, oz ) >> ox ) & 1u ) == 0u )
+		{
+			continue;
+		}
+
+		b3Vec3 p = { ( (float)( block[0] * B3V_BLOCK_OCCLUSION_INTERIOR + ox ) + 0.5f ) * subH,
+					 ( (float)( block[1] * B3V_BLOCK_OCCLUSION_INTERIOR + oy ) + 0.5f ) * subH,
+					 ( (float)( block[2] * B3V_BLOCK_OCCLUSION_INTERIOR + oz ) + 0.5f ) * subH };
+		if ( TakePrimitive( state, p, 0.0f ) )
+		{
+			state->draw->drawPointFcn( b3vToWorld( state->anchor, p ), 3.0f, COLOR_OCCLUSION, state->draw->context );
+		}
+	}
+}
+
 static void DrawBlockPoints( DrawState* state, const b3vBlockGrid* grid, int32_t pool, const int32_t block[3] )
 {
 	if ( state->draw->drawPointFcn == NULL )
 	{
 		return;
 	}
-
-	float h = grid->voxelSize;
-	const uint8_t* codes = grid->sdfPool + (size_t)pool * B3V_BLOCK_SAMPLE_COUNT;
-	const uint64_t* words = grid->occlusionPool + (size_t)pool * B3V_BLOCK_OCCLUSION_WORDS;
-	for ( int32_t j = 0; j < B3V_BLOCK_INTERIOR_COUNT; ++j )
+	if ( ( state->draw->flags & B3V_DRAW_SDF_SURFACE ) != 0u )
 	{
-		int32_t lx = j % 7, ly = ( j / 7 ) % 7, lz = j / 49;
-		uint8_t code = codes[b3vBlockSampleIndex( lx, ly, lz )];
-		bool surface = ( state->draw->flags & B3V_DRAW_SDF_SURFACE ) != 0u && code >= 120u && code <= 136u;
-		bool occluded = ( state->draw->flags & B3V_DRAW_OCCLUSION ) != 0u && ( ( words[lz] >> ( ly * 8 + lx ) ) & 1u ) != 0u;
-		if ( surface == false && occluded == false )
-		{
-			continue;
-		}
-
-		b3Vec3 p = { (float)( block[0] * 7 + lx ) * h, (float)( block[1] * 7 + ly ) * h, (float)( block[2] * 7 + lz ) * h };
-		if ( surface && TakePrimitive( state, p, 0.0f ) )
-		{
-			state->draw->drawPointFcn( b3vToWorld( state->anchor, p ), 4.0f, COLOR_SURFACE, state->draw->context );
-		}
-		if ( occluded && TakePrimitive( state, p, 0.0f ) )
-		{
-			state->draw->drawPointFcn( b3vToWorld( state->anchor, p ), 3.0f, COLOR_OCCLUSION, state->draw->context );
-		}
+		DrawSurfacePoints( state, grid, pool, block );
+	}
+	if ( ( state->draw->flags & B3V_DRAW_OCCLUSION ) != 0u )
+	{
+		DrawOcclusionPoints( state, grid, pool, block );
 	}
 }
 

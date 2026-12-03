@@ -13,9 +13,12 @@
 #define B3V_BLOCK_SIZE 8
 #define B3V_BLOCK_SAMPLE_COUNT 512
 #define B3V_BLOCK_INTERIOR_COUNT 343
-#define B3V_BLOCK_OCCLUSION_WORDS 8
-/// Interior bits of one occlusion word (rows 0-6, columns 0-6).
-#define B3V_OCCLUSION_INTERIOR_MASK 0x007F7F7F7F7F7F7Full
+#define B3V_OCCLUSION_SUBDIV 2
+#define B3V_BLOCK_OCCLUSION_INTERIOR 14
+#define B3V_BLOCK_OCCLUSION_SIZE 16
+#define B3V_BLOCK_OCCLUSION_INTERIOR_COUNT 2744
+#define B3V_BLOCK_OCCLUSION_WORDS 64
+#define B3V_OCCLUSION_HALO_START 14
 /// Short-range SDF half band in voxels.
 #define B3V_SDF_BAND_VOXELS 2.0f
 /// Code for a sample that no triangle reached. Decodes to +band.
@@ -58,7 +61,6 @@ typedef struct b3vGeometryDef
 	int32_t subdivSampleThreshold;
 	/// Default 6, at most B3V_MAX_SUBDIV_DEPTH.
 	int32_t maxSubdivDepth;
-	/// A sample is occluded when its decoded distance in voxels is at most this. Default 0.25.
 	float occlusionBias;
 	/// The window scrolls once the focus block drifts this many blocks from the window center. Default 2.
 	int32_t recenterBlocks;
@@ -111,11 +113,9 @@ typedef struct b3vGeometryBufferView
 {
 	/// Slot to pool index (or B3V_NULL_BLOCK). blockCountX * blockCountY * blockCountZ entries.
 	const int32_t* blockIndexTable;
-	/// Interior occupied-voxel count per slot (0-343).
 	const uint16_t* blockOccupancy;
 	/// blockCapacity * 512 codes. Sample (lx, ly, lz) at (lz * 8 + ly) * 8 + lx.
 	const uint8_t* sdfPool;
-	/// blockCapacity * 8 words. Word lz, bit ly * 8 + lx.
 	const uint64_t* occlusionPool;
 	int32_t blockCountX;
 	int32_t blockCountY;
@@ -173,21 +173,18 @@ B3V_API float b3vGeometry_SampleSdf( const b3vGeometry* geometry, b3Vec3 localPo
 /// Loads the 8 corners of the cell containing localPosition. Returns cell->allocated.
 B3V_API bool b3vGeometry_SampleSdfCell( const b3vGeometry* geometry, b3Vec3 localPosition, b3vSdfCell* cell );
 
-/// Hi-Res Occlusion bit of an absolute grid point. Outside the window or unallocated is false.
+B3V_API float b3vGeometry_GetOcclusionVoxelSize( const b3vGeometry* geometry );
+
 B3V_API bool b3vGeometry_IsOccluded( const b3vGeometry* geometry, int32_t voxelX, int32_t voxelY, int32_t voxelZ );
 
-/// Occlusion of the grid point nearest to localPosition.
 B3V_API bool b3vGeometry_IsOccludedAt( const b3vGeometry* geometry, b3Vec3 localPosition );
 
-/// Occluded grid points in the half-open box [v, v + count) of absolute grid points.
 B3V_API int32_t b3vGeometry_CountOccludedPoints( const b3vGeometry* geometry, int32_t voxelX, int32_t voxelY,
 												 int32_t voxelZ, int32_t countX, int32_t countY, int32_t countZ );
 
-/// Interior occupancy (0-343) of an absolute block. Outside the window or unallocated is 0.
 B3V_API int32_t b3vGeometry_GetBlockOccupancy( const b3vGeometry* geometry, int32_t blockX, int32_t blockY,
 											   int32_t blockZ );
 
-/// Occupancy summed over the 3x3x3 blocks around the block containing localPosition, divided by 27 * 343.
 B3V_API float b3vGeometry_GetTerrainComplexity( const b3vGeometry* geometry, b3Vec3 localPosition );
 
 /// DDA ray cast against Hi-Res Occlusion. translation is the full ray; at most B3V_MAX_RAY_STEPS voxels.
@@ -238,6 +235,17 @@ B3V_INLINE float b3vDecodeSdf( uint8_t code )
 B3V_INLINE int32_t b3vBlockSampleIndex( int32_t lx, int32_t ly, int32_t lz )
 {
 	return ( lz * B3V_BLOCK_SIZE + ly ) * B3V_BLOCK_SIZE + lx;
+}
+
+B3V_INLINE int32_t b3vBlockOcclusionBitIndex( int32_t ox, int32_t oy, int32_t oz )
+{
+	return ( oz * B3V_BLOCK_OCCLUSION_SIZE + oy ) * B3V_BLOCK_OCCLUSION_SIZE + ox;
+}
+
+B3V_INLINE uint32_t b3vBlockOcclusionRow( const uint64_t* words, int32_t oy, int32_t oz )
+{
+	int32_t bit = b3vBlockOcclusionBitIndex( 0, oy, oz );
+	return (uint32_t)( words[bit >> 6] >> ( bit & 63 ) ) & 0xFFFFu;
 }
 
 B3V_API b3vGeometryBufferView b3vGeometry_GetBufferView( const b3vGeometry* geometry );

@@ -5,7 +5,12 @@ set(BOX3D_VORTEXEL_TEST_FILES
 	vortexel_test_macros.h
 	vortexel_test_helpers.h
 	vortexel_test_helpers.c
+	vortexel_test_main.c
 	test_vortexel_internal.c
+	test_vortexel_geometry.c
+	test_vortexel_turbulence.c
+	test_vortexel_thermal.c
+	test_vortexel_physics.c
 )
 
 # Internal utilities are tested directly, which needs the static library (same policy as Box3D tests).
@@ -30,8 +35,7 @@ endif()
 target_include_directories(vortexel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(vortexel_test PRIVATE box3d_vortexel box3d)
 
-# Excludes helpers that need modules which are not implemented yet.
-target_compile_definitions(vortexel_test PRIVATE B3V_STAGE_INTERNAL_ONLY)
+target_compile_definitions(vortexel_test PRIVATE B3V_TEST_EXTERNAL_MAIN)
 
 if(MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
 	target_compile_options(vortexel_test PRIVATE /Wall /wd4820 /wd5045 /wd4061 /wd4711 /wd4710)

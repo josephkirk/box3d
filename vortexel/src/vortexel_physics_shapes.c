@@ -186,6 +186,39 @@ b3vParticleShape b3vMakeRockShape( float radius, uint32_t seed )
 	return shape;
 }
 
+b3vParticleShape b3vMakeSphereShape( float radius )
+{
+	B3V_ASSERT( radius > 0.0f );
+
+	b3vParticleShape shape = MakeShape( b3v_particleSphere, 0 );
+	shape.circumRadius = radius;
+	shape.inRadius = radius;
+	float inverse = 5.0f / ( 2.0f * radius * radius );
+	shape.invInertia = ( b3Vec3 ){ inverse, inverse, inverse };
+	return shape;
+}
+
+b3vParticleShape b3vMakeCapsuleShape( float radius, float halfHeight )
+{
+	B3V_ASSERT( radius > 0.0f && halfHeight > 0.0f );
+
+	b3vParticleShape shape = MakeShape( b3v_particleCapsule, 2 );
+	shape.vertices[0] = ( b3Vec3 ){ 0.0f, -halfHeight, 0.0f };
+	shape.vertices[1] = ( b3Vec3 ){ 0.0f, halfHeight, 0.0f };
+	shape.circumRadius = halfHeight + radius;
+	shape.inRadius = radius;
+
+	float length = 2.0f * halfHeight;
+	float cylinder = length / ( length + ( 4.0f / 3.0f ) * radius );
+	float caps = 1.0f - cylinder;
+	float r2 = radius * radius;
+	float axial = cylinder * 0.5f * r2 + caps * 0.4f * r2;
+	float transverse = cylinder * ( 0.25f * r2 + length * length / 12.0f ) +
+					   caps * ( 0.4f * r2 + 0.25f * length * length + 0.375f * length * radius );
+	shape.invInertia = ( b3Vec3 ){ 1.0f / transverse, 1.0f / axial, 1.0f / transverse };
+	return shape;
+}
+
 static bool HasNearbyPoint( const b3Vec3* kept, int32_t keptCount, b3Vec3 point, float epsSquared )
 {
 	for ( int32_t i = 0; i < keptCount; ++i )
