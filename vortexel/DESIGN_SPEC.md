@@ -3568,14 +3568,14 @@ Each candidate triangle costs one unit: `Spend(1)` first, then `Emit` when it ov
   No node is ever popped twice in a region and no finished subtree is revisited. The leaf order equals a single uninterrupted traversal (left child first), so slicing does not change the output order.
 
 - **Height field** (`b3_heightShape`): `hf = b3Shape_GetHeightField(id)`. The clipped cell range matches `b3QueryHeightField` (`minRow = floor(box.lower.z / scale.z)`, etc., clipped to `[0, rowCount - 2]` and `[0, columnCount - 2]`). Iteration is row-major (row outer, column inner) from `(minRow + R.rowOffset, minCol + R.columnOffset)`, and each examined cell costs `Spend(1)`. Holes (`b3GetHeightFieldMaterialIndices(hf)[cell] == B3_HEIGHT_FIELD_HOLE`) and cells whose corner box misses the query box emit nothing. Corners are decoded with the public accessor: `height = hf->minHeight + hf->heightScale * b3GetHeightFieldCompressedHeights(hf)[index]` and `corner = hf->scale * (column, height, row)`, using the same corner order and the same winding by `hf->clockwise` as `b3QueryHeightField`. The two triangles of a cell are emitted in order, and `R.cellTriangle` records a stop between them.
-- **Hull** (`b3_hullShape`, and compound hull children with the child transform): faces in index order from `R.faceIndex`, `Spend(1)` per face examined; fan triangles (see `TriangulateHull` below) from `R.fanTriangle`; a face is emitted only when its triangle box overlaps the box.
+- **Hull** (`b3_hullShape`, and compound hull children with the child transform): faces in index order from `R.faceIndex`, fan triangles in order from `R.fanTriangle` using cached `hullFanEdge`, `Spend(1)` per candidate fan triangle (and 1 unit for any degenerate `< 3`-edge face); each fan triangle whose `TriangleBox` overlaps `shapeBox` is emitted (no full-face edge scan).
 - **Compound** (`b3_compoundShape`): `compound = b3Shape_GetCompound(id)`. Children `0 .. capsuleCount + hullCount + meshCount + sphereCount - 1` are visited in index order through `b3GetCompoundChild` from `R.compoundChildIdx`:
   - With `R.compoundSubcursor == 0`, examining the child costs `Spend(1)`. Capsule and sphere children are skipped (they become colliders, Section 13.3). Hull and mesh children whose bounds (`hull->aabb`, or `mesh.data->bounds` scaled, transformed by `child.transform`) miss the box are skipped.
   - Any other child sets `R.compoundSubcursor = 1` and runs the hull or mesh rule above with the shared sub-cursor fields (`R.meshBvhStack`, `R.faceIndex`, ...). Its triangles go through `child.transform`.
   - When the child finishes: `R.compoundSubcursor = 0`, `R.compoundChildIdx++` and `ResetSubcursor()` for the sub-cursor fields only.
 - **Sphere and capsule** shapes are skipped (they become colliders, Section 13.3); other types are skipped.
 
-`TriangulateHull` reads the hull through its public layout: verify `hull->version == B3_HULL_VERSION`; points `(const b3Vec3*)((const uint8_t*)hull + hull->pointOffset)`, half-edges `(const b3HullHalfEdge*)((const uint8_t*)hull + hull->edgeOffset)`, faces `(const b3HullFace*)((const uint8_t*)hull + hull->faceOffset)`, planes `(const b3Plane*)((const uint8_t*)hull + hull->planeOffset)`. For each face, fan from the origin of `face.edge` along `next`; if the fan triangle normal disagrees with the face plane normal, swap `b` and `c`. Faces are emitted only when the face triangle box overlaps `shapeBox`.
+`TriangulateHull` reads the hull through its public layout: verify `hull->version == B3_HULL_VERSION`; points `(const b3Vec3*)((const uint8_t*)hull + hull->pointOffset)`, half-edges `(const b3HullHalfEdge*)((const uint8_t*)hull + hull->edgeOffset)`, faces `(const b3HullFace*)((const uint8_t*)hull + hull->faceOffset)`, planes `(const b3Plane*)((const uint8_t*)hull + hull->planeOffset)`. For each face, fan from the origin of `face.edge` along `next`; if the fan triangle normal disagrees with the face plane normal, swap `b` and `c`. Each candidate fan triangle is emitted only when its `TriangleBox` overlaps `shapeBox`.
 
 ### 13.3 `b3vBridge_GatherColliders`
 
@@ -3590,7 +3590,7 @@ for each shape: body = b3Shape_GetBody(id); xf = b3Body_GetTransform(body)
     capsule: c = midpoint of centers; axis = c2 - c1; halfHeight = |axis| / 2;
              rotation = xf.q * (shortest-arc rotation from +Y to axis); radius
     hull:    box from hull->aabb: center = xf * aabb center, halfExtents = aabb extents, rotation = xf.q
-    mesh, height field, compound: box from b3Shape_GetAABB (axis-aligned, identity rotation)
+    mesh, height field, compound: box computed in anchor-relative space with `b3ComputeMeshAABB` / `b3ComputeHeightFieldAABB` / `b3ComputeCompoundAABB` using `localTransform = { b3SubPos(xf.p, anchor), xf.q }` (axis-aligned, identity rotation), avoiding float world-AABB rounding in large double-precision worlds
     center converted with b3vToLocal(anchor, world center)
     linearVelocity = b3Body_GetWorldPointVelocity(body, world center); angularVelocity = b3Body_GetAngularVelocity(body)
     static thin and static primitives: zero velocities
@@ -3600,7 +3600,7 @@ for each shape: body = b3Shape_GetBody(id); xf = b3Body_GetTransform(body)
 
 ### 13.4 `b3vBridge_ApplyWind`
 
-Collects dynamic shapes in bounds with `windFilter`, sorted by id. For each: `p = center of b3Shape_GetAABB`, `wind = sampleFcn(b3vToLocal(anchor, p), ctx)`, `b3Shape_ApplyWind(id, wind, windDrag, windLift, windMaxSpeed, wakeOnWind)`. Bodies are forced, never teleported.
+Collects dynamic shapes in bounds with `windFilter`, sorted by id. For each: compute anchor-relative bounds via `b3Compute*AABB` using `localTransform = { b3SubPos(xf.p, anchor), xf.q }`, sample `wind = sampleFcn(boxCenter, ctx)`, skip non-finite wind (`!b3IsValidVec3(wind)`), and call `b3Shape_ApplyWind(id, wind, windDrag, windLift, windMaxSpeed, wakeOnWind)`, returning the number of shapes applied. Bodies are forced, never teleported.
 
 ---
 

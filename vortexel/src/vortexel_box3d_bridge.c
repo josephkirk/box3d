@@ -604,54 +604,33 @@ static bool EmitHull( SliceContext* slice, const b3HullData* hull, b3Transform c
 	{
 		int32_t first = (int32_t)faces[region->faceIndex].edge;
 		int32_t edge;
-		if ( region->fanTriangle == 0 )
+		if ( slice->bridge->hullFanEdge >= 0 && slice->bridge->hullFanEdge < hull->edgeCount )
+		{
+			edge = slice->bridge->hullFanEdge;
+		}
+		else
+		{
+			edge = (int32_t)edges[first].next;
+			slice->bridge->hullFanEdge = edge;
+		}
+
+		if ( region->fanTriangle == 0 && (int32_t)edges[edge].next == first )
 		{
 			if ( Spend( slice ) == false )
 			{
 				return false;
 			}
-
-			b3AABB faceBox = EmptyBox();
-			edge = first;
-			int32_t guard = 0;
-			do
-			{
-				faceBox = AddPoint( faceBox, points[edges[edge].origin] );
-				edge = (int32_t)edges[edge].next;
-				guard += 1;
-			}
-			while ( edge != first && guard < hull->edgeCount );
-
-			if ( Overlaps( faceBox, box ) == false )
-			{
-				region->faceIndex += 1;
-				region->fanTriangle = 0;
-				slice->bridge->hullFanEdge = -1;
-				continue;
-			}
-
-			edge = (int32_t)edges[first].next;
-			slice->bridge->hullFanEdge = edge;
-		}
-		else
-		{
-			edge = slice->bridge->hullFanEdge;
-			if ( edge < 0 || edge >= hull->edgeCount )
-			{
-				edge = (int32_t)edges[first].next;
-				for ( int32_t k = 0; k < region->fanTriangle; ++k )
-				{
-					edge = (int32_t)edges[edge].next;
-				}
-				slice->bridge->hullFanEdge = edge;
-			}
+			region->faceIndex += 1;
+			region->fanTriangle = 0;
+			slice->bridge->hullFanEdge = -1;
+			continue;
 		}
 
 		b3Vec3 normal = planes[region->faceIndex].normal;
 		b3Vec3 origin = points[edges[first].origin];
-		while ( (int32_t)edges[edge].next != first )
+		while ( (int32_t)edges[edge].next != first && region->fanTriangle < hull->edgeCount )
 		{
-			if ( region->fanTriangle > 0 && Spend( slice ) == false )
+			if ( Spend( slice ) == false )
 			{
 				return false;
 			}
@@ -659,10 +638,13 @@ static bool EmitHull( SliceContext* slice, const b3HullData* hull, b3Transform c
 			int32_t next = (int32_t)edges[edge].next;
 			b3Vec3 b = points[edges[edge].origin];
 			b3Vec3 c = points[edges[next].origin];
-			bool swap = b3Dot( b3Cross( b3Sub( b, origin ), b3Sub( c, origin ) ), normal ) < 0.0f;
-			if ( Emit( slice, childTransform, origin, swap ? c : b, swap ? b : c ) == false )
+			if ( Overlaps( TriangleBox( origin, b, c ), box ) )
 			{
-				return false;
+				bool swap = b3Dot( b3Cross( b3Sub( b, origin ), b3Sub( c, origin ) ), normal ) < 0.0f;
+				if ( Emit( slice, childTransform, origin, swap ? c : b, swap ? b : c ) == false )
+				{
+					return false;
+				}
 			}
 			region->fanTriangle += 1;
 			edge = next;
