@@ -14,6 +14,7 @@ int VortexelGeometryTest( void );
 int VortexelTurbulenceTest( void );
 int VortexelThermalTest( void );
 int VortexelPhysicsTest( void );
+int VortexelIntegrationTest( void );
 
 static int ReportModule( const char* name, int64_t before, int64_t computed, int64_t* total )
 {
@@ -78,6 +79,7 @@ int main( void )
 	VRUN_TEST( VortexelThermalTest );
 	VRUN_TEST( VortexelPhysicsTest );
 	VRUN_TEST( DefaultMemoryBudgetTest );
+	VRUN_TEST( VortexelIntegrationTest );
 	printf( "vortexel_test passed, byte count %lld\n", (long long)b3vGetByteCount() );
 	return 0;
 }

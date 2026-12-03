@@ -184,3 +184,6 @@ float b3vValueNoise3( b3Vec3 p, uint32_t seed );
 
 // Checksum over any buffer, used by determinism tests.
 uint32_t b3vChecksum( const void* data, int32_t byteCount );
+
+struct b3vBridge;
+int32_t b3vBridge_GetMaxMeshBvhTop( const struct b3vBridge* bridge );

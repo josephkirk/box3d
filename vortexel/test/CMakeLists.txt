@@ -11,6 +11,7 @@ set(BOX3D_VORTEXEL_TEST_FILES
 	test_vortexel_turbulence.c
 	test_vortexel_thermal.c
 	test_vortexel_physics.c
+	test_vortexel_integration.c
 )
 
 # Internal utilities are tested directly, which needs the static library (same policy as Box3D tests).

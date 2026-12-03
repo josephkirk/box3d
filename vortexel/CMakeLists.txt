@@ -14,6 +14,8 @@ set(BOX3D_VORTEXEL_SOURCE_FILES
 	src/vortexel_thermal.c
 	src/vortexel_physics.c
 	src/vortexel_physics_shapes.c
+	src/vortexel_box3d_bridge.c
+	src/vortexel_system.c
 )
 
 set(BOX3D_VORTEXEL_INCLUDE_FILES
