@@ -177,7 +177,7 @@ Each module can also be used directly through its own header (`b3vGeometry_Creat
 
 | File | Contents |
 |---|---|
-| `sample_vortexel.cpp` | The `Geometry SDF`, `Wind Tunnel`, and `Grass Fire and Debris` samples |
+| `sample_vortexel.cpp` | The `Geometry SDF`, `Wind Tunnel`, `Grass Fire and Debris`, and `Vortexel Courtyard` samples |
 | `CMakeLists.txt` | Adds the sample source to the upstream `samples` target without editing `samples/` |
 
 ## Memory Footprint
@@ -206,56 +206,62 @@ Where most of the memory goes:
 
 `b3vSystem_Create` checks every module against `b3vMemoryLimits` (the total must stay strictly below 100 MiB) before it allocates anything. `b3vComputeSystemMemory` reports the budget of a definition in advance, and `b3vGetByteCount` reports the bytes currently allocated by Vortexel.
 
+## Wind and Physics Coherence
+
+`b3vTurbulence_SampleWind` applies fluid-filtered trilinear sampling across non-solid grid corners. Solid surface and collider cells probe open neighboring air (`+Y` on ground floors, then horizontal open neighbors for stationary colliders) while returning zero wind inside `IndoorVolume` regions and leeward shelter, so resting leaves, thermal grass nodes, and low dynamic Box3D crates respond naturally to wind without dead-air floor artifacts. In Tiny Physics, resting light debris wakes up when `windResponse / scale * |relativeWind| > friction * |gravity|` (while heavy rocks remain settled), and airborne `B3V_SHAPE_THIN` leaves receive descent-opposing glide lift and airflow flutter torque.
+
 ## Interactive Samples
 
-Build the `samples` target with `BOX3D_VORTEXEL=ON`, run the Box3D samples application, and open the **Vortexel** category. Each sample steps a `b3vSystem` focused on the camera pivot, uses a thread pool of up to 8 workers, and shows live statistics (step time, memory per module, blocks, queue, wind cells, thermal nodes, and particles) in its ImGui panel.
+Build the `samples` target with `BOX3D_VORTEXEL=ON`, run the Box3D samples application, and open the **Vortexel** category. Each sample steps a `b3vSystem` focused on the camera pivot, runs with an 8-worker thread pool (`VortexelTaskPool`), renders shaded 3D geometry, particles, rain streaks, glowing HDR embers, flickering flame tongues tilted along wind vectors, and speed-colored wind slices from the public buffer views, draws a 3D cursor tool ring with live probe telemetry, and reports live `b3vSystemStats` in ImGui.
 
 ### Geometry SDF
 
-A wave height field, static hull buildings, a thin roof box in the thin collider category, and a torus mesh.
+A wave height field, static hull buildings, a thin `0.1 m` pavilion roof (`kThinCategory`), a torus mesh, and a continuous rain/spark cascade onto the roof.
 
 | Control | Action |
 |---|---|
-| Left click | Ray cast against the occlusion grid and show the hit point and normal |
+| Click tool selector | Switch left-click between `Raycast Probe`, `Manual Build Brush`, and `Debris Burst` |
+| `Thin-Roof Collider (Hole Prevention)` | Toggle `kThinCategory` collider protection to observe raindrops bouncing on the `0.1 m` roof versus leaking through the `0.5 m` SDF grid |
 | `Blocks`, `SDF surface points`, `Colliders`, `Build queue` | Debug draw toggles |
-| `Occlusion slice`, `Slice height` | Occlusion display at an adjustable height |
-| `Draw radius` | Culling radius of the debug draw |
-| `Manual build` | Turns automatic building off |
-| `Build half extent`, `Build Around Cursor`, `Clear` | Size of a manual build region, build it, or free all blocks |
+| `Occlusion slice`, `Slice height`, `Draw radius` | Occlusion slice inspection and culling radius |
+| `Manual build`, `Build half extent`, `Build Around Cursor`, `Clear` | Switch between automatic and manual building or free all blocks |
 
 ### Wind Tunnel
 
-Canyon walls, a hollow house with an indoor volume, a rotating kinematic paddle that occludes wind, and light dynamic crates that the wind pushes.
+Cliff canyon walls, a hollow house enclosing an `IndoorVolume`, a rotating kinematic paddle that occludes wind, 18 lightweight dynamic Box3D rigid bodies in both open lanes and inside the house, and continuous leaf/mote tracers flowing through the tunnel.
 
 | Control | Action |
 |---|---|
-| Left click | Spawn a sphere blast emitter that lives for 1 second |
+| Click tool selector | Switch left-click between `Wind Blast`, `Place Fan`, `Place Vortex`, and `Spawn Crate + Leaves` |
 | `Wind direction`, `Wind speed` | Global wind sliders |
-| `Simulation (off = fallback)` | Switch between the grid simulation and the analytic fallback |
+| `Simulation (off = fallback)` | Switch between the grid fluid solver and the analytic fallback |
 | `Cone Fan`, `Cylinder Vortex`, `Box Calm Zone`, `None` | Emitter presets |
 | `Wind arrows on slice`, `Pressure (red +, green -)`, `Injection mask`, `Slice height` | Slice visualizations |
 | `Emitters`, `Indoor volumes`, `Colliders`, `Draw radius` | Debug draw toggles and culling radius |
 
-The panel also prints the sampled wind at the cursor.
-
 ### Grass Fire and Debris
 
-A hilly height field covered by 19,600 grass nodes at 0.8 m spacing, scattered rocks, pebbles, and a kinematic capsule sword.
+A hilly height field covered by 19,600 grass nodes at `0.8 m` spacing (pre-ignited at launch), scattered rock hulls, resting autumn leaf drifts, rising glowing HDR fire embers carried downwind, pebbles, and a kinematic capsule sword.
 
 | Control | Action |
 |---|---|
-| Left click | Ignite grass (forced ignite source) |
-| `E` or `Extinguish (E)` | Extinguish around the cursor |
-| `B` or `Debris (B)` | Spawn 500 debris particles (tetrahedron, box, rock, triangular prism) |
-| `L` or `Leaves (L)` | Spawn 300 leaves that show the wake-up overreaction |
-| `S` or `Sword (S)` | Sweep the sword and launch pebbles |
-| `Ignite at cursor` | Ignite without clicking in the scene |
-| `Regrow grass`, `Clear particles` | Reset all nodes, or remove particles and respawn the pebbles |
-| `Wind speed`, `Wind direction` | Drive downwind fire spread and flame tilt |
-| `Thermal nodes and flame tilt`, `Thermal links`, `Particles`, `Particle contacts`, `Colliders` | Debug draw toggles |
-| `Wind arrows on slice`, `Slice height`, `Draw radius` | Wind slice and culling radius |
+| Click tool selector | Switch left-click between `Ignite`, `Extinguish (E)`, `Wind Gust Blast`, `Spawn Debris / Leaves`, and `Sweep Sword at Cursor` |
+| `E`, `B`, `L`, `S` or matching ImGui buttons | Extinguish around cursor, spawn 500 debris particles, spawn 300 leaves, or sweep the kinematic sword |
+| `Thermal Updraft Plumes` | Toggle buoyant thermal wind plumes rising over burning clusters |
+| `Regrow grass`, `Clear particles` | Reset thermal nodes or respawn pebbles and starter leaves |
+| `Wind speed`, `Wind direction` | Drive downwind fire spread, flame tilt, embers, and leaf scatter |
+| `Thermal nodes and flame tilt`, `Thermal links`, `Particles`, `Particle contacts`, `Colliders` | Render toggles plus `Wind arrows on slice` |
 
 The panel counts thermal events read from `b3vThermal_GetEvents`.
+
+### Vortexel Courtyard
+
+Flagship all-in-one scene created with `b3vSystem_CreateForWorld`, uniting stone windbreak walls, a thin-roofed hut enclosing an `IndoorVolume`, a spreading campfire releasing HDR embers and thermal updrafts, a courtyard grass patch, dynamic crates/barrels/planks, leaf drifts, a windmill paddle, and rain falling over the thin roof.
+
+| Control | Action |
+|---|---|
+| Click tool selector | Switch left-click between `Fireball`, `Wind Gust`, `Water Extinguish`, `Drop Crate + Debris`, `Drop Leaves`, and `SDF Raycast` |
+| Feature & overlay toggles | Adjust wind speed/direction, toggle rain/updrafts/simulation/thin-roof collider, and inspect SDF blocks, flames, particles, wind slices, pressure, Dual-Mask weights, and indoor calm zones |
 
 ## License
 
