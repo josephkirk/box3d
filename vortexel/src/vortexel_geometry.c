@@ -58,6 +58,7 @@ void b3vBlockGrid_UpdateHalos( b3vBlockGrid* grid, const b3vTaskSystem* taskSyst
 #define MAX_GRID_COORDINATE 1.0e9f
 // Colliders that cover more hash cells than this go to the overflow list.
 #define COLLIDER_MAX_CELLS 64
+#define COLLIDER_QUERY_BUCKETS 64
 // Absolute margin of the provider query box in meters.
 #define QUERY_EPSILON 1e-4f
 
@@ -1126,6 +1127,100 @@ int32_t b3vGeometry_QueryCollidersAtPoint( const b3vGeometry* geometry, b3Vec3 l
 	capacity = indices != NULL ? b3vMaxInt( capacity, 0 ) : 0;
 	ColliderQuery query = { geometry->colliderBounds, localPosition, indices, capacity, 0, 0 };
 	b3vSpatialHash_QueryPoint( &geometry->colliderHash, localPosition, CollectCollider, &query );
+	return query.total;
+}
+
+typedef struct EntryRun
+{
+	const int32_t* next;
+	const int32_t* end;
+} EntryRun;
+
+typedef struct BoundsQuery
+{
+	const b3AABB* bounds;
+	b3AABB box;
+	int32_t* indices;
+	int32_t capacity;
+	int32_t total;
+} BoundsQuery;
+
+static void CollectOverlapping( BoundsQuery* query, int32_t item )
+{
+	if ( b3AABB_Overlaps( query->bounds[item], query->box ) == false )
+	{
+		return;
+	}
+
+	if ( query->total < query->capacity )
+	{
+		query->indices[query->total] = item;
+	}
+	query->total += 1;
+}
+
+static void MergeRuns( EntryRun* runs, int32_t runCount, BoundsQuery* query )
+{
+	for ( ;; )
+	{
+		int32_t item = INT32_MAX;
+		for ( int32_t r = 0; r < runCount; ++r )
+		{
+			if ( runs[r].next < runs[r].end && *runs[r].next < item )
+			{
+				item = *runs[r].next;
+			}
+		}
+
+		if ( item == INT32_MAX )
+		{
+			return;
+		}
+
+		for ( int32_t r = 0; r < runCount; ++r )
+		{
+			if ( runs[r].next < runs[r].end && *runs[r].next == item )
+			{
+				runs[r].next += 1;
+			}
+		}
+		CollectOverlapping( query, item );
+	}
+}
+
+int32_t b3vGeometry_QueryCollidersInAABB( const b3vGeometry* geometry, b3AABB localBounds, int32_t* indices, int32_t capacity )
+{
+	if ( geometry == NULL || !( localBounds.lowerBound.x <= localBounds.upperBound.x ) ||
+		 !( localBounds.lowerBound.y <= localBounds.upperBound.y ) ||
+		 !( localBounds.lowerBound.z <= localBounds.upperBound.z ) )
+	{
+		return 0;
+	}
+
+	capacity = indices != NULL ? b3vMaxInt( capacity, 0 ) : 0;
+	BoundsQuery query = { geometry->colliderBounds, localBounds, indices, capacity, 0 };
+	const b3vSpatialHash* hash = &geometry->colliderHash;
+	int32_t buckets[COLLIDER_QUERY_BUCKETS];
+	int32_t bucketCount = b3vSpatialHash_CollectBuckets( hash, localBounds, buckets, COLLIDER_QUERY_BUCKETS );
+
+	if ( bucketCount == COLLIDER_QUERY_BUCKETS && bucketCount < hash->bucketCount )
+	{
+		for ( int32_t i = 0; i < geometry->colliderCount; ++i )
+		{
+			CollectOverlapping( &query, i );
+		}
+		return query.total;
+	}
+
+	EntryRun runs[COLLIDER_QUERY_BUCKETS + 1];
+	for ( int32_t b = 0; b < bucketCount; ++b )
+	{
+		runs[b].next = hash->entries + hash->bucketStart[buckets[b]];
+		runs[b].end = hash->entries + hash->bucketStart[buckets[b] + 1];
+	}
+	runs[bucketCount].next = hash->overflow;
+	runs[bucketCount].end = hash->overflow + hash->overflowCount;
+	MergeRuns( runs, bucketCount + 1, &query );
 	return query.total;
 }
 

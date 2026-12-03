@@ -166,6 +166,9 @@ B3V_API const b3vDynamicCollider* b3vGeometry_GetColliders( const b3vGeometry* g
 B3V_API int32_t b3vGeometry_QueryCollidersAtPoint( const b3vGeometry* geometry, b3Vec3 localPosition, int32_t* indices,
 												   int32_t capacity );
 
+B3V_API int32_t b3vGeometry_QueryCollidersInAABB( const b3vGeometry* geometry, b3AABB localBounds, int32_t* indices,
+												  int32_t capacity );
+
 /// Trilinear short-range SDF in meters. Corners in unallocated blocks or outside the window read +band
 /// meters (Section 9.2 neighbor fallback).
 B3V_API float b3vGeometry_SampleSdf( const b3vGeometry* geometry, b3Vec3 localPosition );

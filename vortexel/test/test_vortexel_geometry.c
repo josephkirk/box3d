@@ -1325,10 +1325,99 @@ static int ColliderQueryCase( void )
 	return 0;
 }
 
+static b3AABB Box( float x0, float y0, float z0, float x1, float y1, float z1 )
+{
+	b3AABB box = { { x0, y0, z0 }, { x1, y1, z1 } };
+	return box;
+}
+
+static int CheckRandomAabbQueries( b3vGeometry* geometry )
+{
+	b3vRandom random = b3vMakeRandom( 57u, 9u );
+	b3vDynamicCollider colliders[200];
+	for ( int32_t i = 0; i < 200; ++i )
+	{
+		b3Vec3 center = Vec( b3vRandomRange( &random, -20.0f, 20.0f ), b3vRandomRange( &random, -20.0f, 20.0f ),
+							 b3vRandomRange( &random, -20.0f, 20.0f ) );
+		colliders[i] = b3vMakeSphereCollider( center, b3vRandomRange( &random, 0.1f, 3.0f ) );
+	}
+	b3vGeometry_SetColliders( geometry, colliders, 200 );
+	VENSURE( b3vGeometry_GetStats( geometry ).colliderOverflows == 0 );
+
+	for ( int32_t q = 0; q < 300; ++q )
+	{
+		b3Vec3 lower = Vec( b3vRandomRange( &random, -22.0f, 20.0f ), b3vRandomRange( &random, -22.0f, 20.0f ),
+							b3vRandomRange( &random, -22.0f, 20.0f ) );
+		float size = q % 10 == 0 ? 40.0f : b3vRandomRange( &random, 0.0f, 6.0f );
+		b3AABB query = { lower, b3Add( lower, Vec( size, size, size ) ) };
+
+		int32_t indices[200];
+		int32_t total = b3vGeometry_QueryCollidersInAABB( geometry, query, indices, 200 );
+		int32_t expected = 0;
+		for ( int32_t i = 0; i < 200; ++i )
+		{
+			if ( b3AABB_Overlaps( b3vColliderBounds( colliders + i ), query ) )
+			{
+				VENSURE( expected < total && indices[expected] == i );
+				expected += 1;
+			}
+		}
+		VENSURE( total == expected );
+	}
+	return 0;
+}
+
+static int ColliderAabbQueryCase( void )
+{
+	b3vGeometryDef def = MakeDef( NULL, NULL, 14, 14, 14, 8 );
+	def.colliderQueryMargin = 0.0f;
+	b3vGeometry* geometry = b3vGeometry_Create( &def );
+	VENSURE( geometry != NULL );
+
+	b3vDynamicCollider colliders[5];
+	colliders[0] = b3vMakeSphereCollider( b3Vec3_zero, 1.0f );
+	colliders[1] = b3vMakeSphereCollider( Vec( 10.0f, 0.0f, 0.0f ), 1.0f );
+	colliders[2] = b3vMakeBoxCollider( Vec( 2.0f, 0.0f, 0.0f ), b3Quat_identity, Vec( 0.5f, 0.5f, 0.5f ) );
+	colliders[3] = b3vMakeBoxCollider( b3Vec3_zero, b3Quat_identity, Vec( 100.0f, 100.0f, 100.0f ) );
+	colliders[4] = b3vMakeSphereCollider( Vec( 4.5f, 0.0f, 0.0f ), 0.25f );
+	b3vGeometry_SetColliders( geometry, colliders, 5 );
+	int64_t bytes = b3vGetByteCount();
+
+	int32_t indices[8] = { 0 };
+	b3AABB near = Box( 1.1f, -0.1f, -0.1f, 1.6f, 0.1f, 0.1f );
+	VENSURE( b3vGeometry_QueryCollidersAtPoint( geometry, Vec( 1.35f, 0.0f, 0.0f ), indices, 8 ) == 1 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, near, indices, 8 ) == 2 );
+	VENSURE( indices[0] == 2 && indices[1] == 3 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, Box( 1.0f, 0.0f, 0.0f, 1.6f, 0.0f, 0.0f ), indices, 8 ) == 3 );
+	VENSURE( indices[0] == 0 && indices[1] == 2 && indices[2] == 3 );
+
+	b3AABB wide = Box( -2.0f, -1.0f, -1.0f, 12.0f, 1.0f, 1.0f );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, wide, indices, 8 ) == 5 );
+	VENSURE( indices[0] == 0 && indices[1] == 1 && indices[2] == 2 && indices[3] == 3 && indices[4] == 4 );
+	indices[2] = -7;
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, wide, indices, 2 ) == 5 );
+	VENSURE( indices[0] == 0 && indices[1] == 1 && indices[2] == -7 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, wide, NULL, 0 ) == 5 );
+
+	b3AABB huge = Box( -1.0e4f, -1.0e4f, -1.0e4f, 1.0e4f, 1.0e4f, 1.0e4f );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, huge, indices, 8 ) == 5 );
+	VENSURE( indices[0] == 0 && indices[4] == 4 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, Box( 1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f ), indices, 8 ) == 0 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( NULL, wide, indices, 8 ) == 0 );
+	VENSURE( b3vGetByteCount() == bytes );
+
+	VENSURE( CheckRandomAabbQueries( geometry ) == 0 );
+	b3vGeometry_SetColliders( geometry, NULL, 0 );
+	VENSURE( b3vGeometry_QueryCollidersInAABB( geometry, wide, indices, 8 ) == 0 );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
 static int CollidersTest( void )
 {
 	VRUN_SUBTEST( ColliderShapeCase );
 	VRUN_SUBTEST( ColliderQueryCase );
+	VRUN_SUBTEST( ColliderAabbQueryCase );
 	VENSURE( b3vGetByteCount() == 0 );
 	return 0;
 }

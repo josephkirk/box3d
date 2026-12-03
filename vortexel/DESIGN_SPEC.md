@@ -1391,6 +1391,9 @@ B3V_API const b3vDynamicCollider* b3vGeometry_GetColliders( const b3vGeometry* g
 B3V_API int32_t b3vGeometry_QueryCollidersAtPoint( const b3vGeometry* geometry, b3Vec3 localPosition, int32_t* indices,
 												   int32_t capacity );
 
+B3V_API int32_t b3vGeometry_QueryCollidersInAABB( const b3vGeometry* geometry, b3AABB localBounds, int32_t* indices,
+												  int32_t capacity );
+
 /// Trilinear short-range SDF in meters. Corners in unallocated blocks or outside the window read +band
 /// meters (Section 9.2 neighbor fallback).
 B3V_API float b3vGeometry_SampleSdf( const b3vGeometry* geometry, b3Vec3 localPosition );
@@ -2864,6 +2867,8 @@ for each halo sub-voxel o in [0,15]^3 with any component >= 14:
 
 `b3vGeometry_SetColliders` copies up to `colliderCapacity` records, computes `colliderBounds[i] = b3vColliderBounds(c)` inflated by `colliderQueryMargin`, and rebuilds the collider spatial hash (Section 16.5). `b3vGeometry_QueryCollidersAtPoint` visits the point's bucket plus the overflow list, keeps candidates whose inflated bounds contain the point, sorts them ascending (insertion sort, at most a few dozen), and writes up to `capacity`.
 
+`b3vGeometry_QueryCollidersInAABB` collects the unique hash buckets of the query box (at most 64), merges their ascending entry lists and the overflow list without allocating, and keeps colliders whose inflated bounds overlap the box (touching counts). A box that fills all 64 bucket slots while the hash has more buckets scans every stored collider instead. An inverted or NaN box returns 0.
+
 Signed distances (`b3vColliderSignedDistance`), with `q = b3InvRotateVector(rotation, p - center)`:
 
 - Sphere: `d = |q| - r`, `n = q / |q|` (fallback `(0, 1, 0)` when `|q| < 1e-6`).
@@ -3371,7 +3376,7 @@ For a planar field `d = dot(m, p) + c`, `g = 4 h m`, the exact outward normal, i
 
 ### 12.6 D. Dynamic collider contacts
 
-For each candidate from `QueryCollidersAtPoint(x)` with `B3V_COLLIDER_PUSHES_PARTICLES` (ascending index):
+For each candidate from `QueryCollidersInAABB([x - Rc, x + Rc])` with `B3V_COLLIDER_PUSHES_PARTICLES` (ascending index; if there are more than 64 candidates, every collider is tested instead). The particle bounds, not its center, drive the query, so contacts do not depend on `colliderQueryMargin`:
 
 ```
 dc = b3vColliderSignedDistance(col, x, &n); if dc - Rc > 0: continue
@@ -4041,6 +4046,7 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | G17 | PoolSaturation | `blockCapacity = 64` with a plane `y = 10.25` touching more than 64 blocks: the build completes without assert or crash; `allocatedBlocks == 64`; `blockOverflows` equals the number of touched regions minus 64; the free list is empty and holds no duplicate index; `blockIndex` maps exactly 64 slots to distinct pool indices; every allocated block passes the G6 halo check; `b3vGetByteCount` is unchanged by stepping. Overflow reads (Section 9.8): (1) for an overflowed block whose `+x`, `+y` and `+z` neighbors are all unallocated, every interior and boundary point on the plane returns `+2h` and `SampleSdfCell` reports `allocated = false`; (2) for an overflowed block `B` whose `+x` neighbor is allocated (an outer-ring block next to the allocated core), points in cells with local `x` base in `[0, 5]` return `+2h` with `allocated = false`, while points in the boundary cell with local `x` base 6 return the trilinear blend of `+2` (the corners in `B`) and the neighbor's stored boundary codes (the corners in `B + (1,0,0)`), within `1e-6` of that formula, with `allocated = true`. A second `RequestFullBuild` leaves `allocatedBlocks`, the allocated slot set and their codes identical and adds the same overflow count again |
 | G15 | HeaderIsolation | the file includes `vortexel_geometry.h` first; `#if defined( B3V_TURBULENCE_HEADER ) || defined( B3V_THERMAL_HEADER ) || defined( B3V_PHYSICS_HEADER ) || defined( B3V_BRIDGE_HEADER )` then `#error` |
 | G18 | ThinFeature | two parallel walls 0.5 m apart (`x = 0.125 / 0.625` and `3.375 / 3.875`, across a block boundary): both walls are occluded and the sub-voxel corridor between them stays clear for point, count and ray queries (corridor gaps of 1 and 14 sub-voxels) |
+| G19 | ColliderAabbQuery | `colliderQueryMargin = 0`: box overlap finds colliders a point query at the box center misses; ascending, deduplicated, capacity-limited results; huge, inverted and `NULL` queries; 300 random boxes against brute force over 200 colliders; no allocation |
 
 ### 18.2 `test_vortexel_turbulence.c` (`VortexelTurbulenceTest`)
 
@@ -4107,6 +4113,7 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | P18 | RoundShapeCollider | both rest on a static box collider and are woken and pushed by a moving box |
 | P19 | RoundShapePair | sphere and capsule collide head-on through their inspheres and separate |
 | P20 | RoundShapeDraw | `drawSphereFcn` and `drawCapsuleFcn` receive scaled radii and endpoints; box fallback when they are `NULL` |
+| P21 | ZeroMarginCollider | `colliderQueryMargin = 0`: a sphere and a capsule of radius 0.5 centered 0.25 m outside a moving box receive its impulse |
 
 ### 18.5 `test_vortexel_integration.c` (`VortexelIntegrationTest`)
 

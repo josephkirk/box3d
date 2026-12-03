@@ -662,8 +662,11 @@ static void SolveColliderContacts( const StepContext* context, b3vParticle* part
 {
 	const b3vGeometry* geometry = context->physics->def.geometry;
 	int32_t candidates[B3V_PHYSICS_COLLIDER_CANDIDATES];
-	int32_t total =
-		b3vGeometry_QueryCollidersAtPoint( geometry, particle->position, candidates, B3V_PHYSICS_COLLIDER_CANDIDATES );
+	const b3vParticleShape* shape = context->physics->shapes + particle->shapeIndex;
+	float radius = shape->circumRadius * particle->scale;
+	b3Vec3 extent = { radius, radius, radius };
+	b3AABB bounds = { b3Sub( particle->position, extent ), b3Add( particle->position, extent ) };
+	int32_t total = b3vGeometry_QueryCollidersInAABB( geometry, bounds, candidates, B3V_PHYSICS_COLLIDER_CANDIDATES );
 
 	if ( total <= B3V_PHYSICS_COLLIDER_CANDIDATES )
 	{
