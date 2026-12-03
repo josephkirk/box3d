@@ -3166,6 +3166,13 @@ SampleGrid: trilinear on the cell-centered output velocity[] (Section 10.12, ste
     grid return fallbackWind(position)
 ```
 
+**Fluid-filtered surface and collider sampling.** `SampleGrid` never reads the solver buffers differently; it only chooses which cells to read. The owning cell is `(ix, iy, iz) = clamp(floor(g), 0, cells - 1)`.
+
+- Owning cell fluid: trilinear over the 8 corners, skipping solid corners and renormalizing by the remaining weight (the plain trilinear result, bit for bit, when every corner is fluid; `velocity[owner]` when the remaining weight is at most `1e-6`). A sample just above a solid floor keeps the full fluid speed instead of being averaged with the zero velocity of the floor cell, and the corners never reach past the cell that owns the sample, so a one-cell wall never leaks wind to its lee side.
+- Owning cell solid and `INDOOR`: zero.
+- Owning cell solid, otherwise: if the cell above is neither solid nor indoor, the fluid-filtered sample at `(g.x, iy + 1.5, g.z)`. Floor surface cells, hill slopes and anything resting on them (leaves, grass nodes, low bodies) read the air just above them. Downward and sideways probes are never used for terrain, so walls, enclosed interiors and deep solids keep reading their stored zero velocity.
+- Owning cell is a collider cell (`B3V_CELL_COLLIDER`) with no open cell above: the mean `velocity[]` of the open `-X, +X, -Z, +Z` neighbors in that order; with none open, `solidVelocity` when its length exceeds `1e-3` m/s, else `velocity[owner]`. Open air is preferred over the collider's own velocity so that a body sampling wind at its own center (`b3vBridge_ApplyWind`) sees the surrounding flow rather than its own motion, which would cancel the push.
+
 Batch sampling is the same per point. All sampling is `const` and thread-safe between steps.
 
 ---
@@ -3316,6 +3323,29 @@ Wake-Up Overreaction (thin shapes only):
 ```
 
 The grid wind cannot slip under a flat resting leaf at 1 m resolution; this intentional exaggeration replaces that missing physics.
+
+**Strong-wind debris wake-up (non-thin shapes).** A resting non-thin particle with `restTime >= 0` wakes when the wind drag beats static friction:
+
+```
+rel = wind - v; drive = shape.windResponse / scale * |rel|; grip = shape.friction * |gravity|
+if drive > grip:
+    strength = min(1, (drive - grip) / grip + 0.5)
+    v += normalize(horizontal(rel)) * 0.1 * |rel| * strength + up * 0.25 * wakeLiftScale * |rel| * strength
+    w += cross(up, normalize(horizontal(rel))) * 0.25 * wakeSpin * strength * jitter
+    clear RESTING, set WOKEN, restTime = -wakeCooldown
+```
+
+Built-in rocks (`windResponse` 0.03, friction 0.7) and boxes (0.05, 0.6) need over 100 m/s and never wake from wind alone; light debris configured with `windResponse` 1.2 to 2.5 and low friction wakes and slides downwind in moderate wind.
+
+**Thin-leaf glide and flutter (airborne thin shapes, no contact this substep).** With `hw = |horizontal(rel)|` and `descent = max(0, -dot(v, up))`:
+
+```
+a += up * min(wakeLiftScale * hw * descent, 0.5 * |gravity|)          // glide: slows descent in moving air
+alpha = 0.5 * wakeSpin * hw * (j1 * cross(up, dirH) + j2 * dirH)        // j1, j2 in [-1, 1] from the step hash
+w += h * alpha
+```
+
+Both terms vanish in still air, and the lift is capped below gravity and only opposes descent, so leaves always settle.
 
 ### 12.4 B. Positions
 

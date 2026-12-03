@@ -1021,6 +1021,65 @@ static int WakeUpTest( void )
 	return 0;
 }
 
+static int WindWakeLightDebrisTest( void )
+{
+	float ground = 0.25f;
+	TestPlaneContext plane = TestMakePlaneContext( Vec( 0.0f, 1.0f, 0.0f ), ground );
+	b3vGeometryDef geometryDef = MakeGeometryDef( TestPlaneProvider, &plane );
+	b3vGeometry* geometry = TestBuildGeometry( &geometryDef, 200 );
+	VENSURE( geometry != NULL );
+
+	b3vTurbulenceDef turbulenceDef = b3vDefaultTurbulenceDef();
+	turbulenceDef.enableSimulation = false;
+	b3vTurbulence* turbulence = b3vTurbulence_Create( &turbulenceDef );
+	VENSURE( turbulence != NULL );
+
+	b3vPhysicsDef def = MakePhysicsDef( 4 );
+	def.geometry = geometry;
+	def.turbulence = turbulence;
+	b3vPhysics* physics = b3vPhysics_Create( &def );
+	VENSURE( physics != NULL );
+
+	b3vParticleShape debris = b3vMakeBoxShape( Vec( 0.1f, 0.04f, 0.12f ) );
+	debris.windResponse = 1.5f;
+	debris.friction = 0.3f;
+	b3vParticleShape rock = b3vMakeRockShape( 0.12f, 5u );
+	rock.windResponse = 0.03f;
+	rock.friction = 0.7f;
+	VENSURE( b3vPhysics_AddShape( physics, &debris ) == 0 );
+	VENSURE( b3vPhysics_AddShape( physics, &rock ) == 1 );
+	VENSURE( SpawnOne( physics, 0, Vec( 0.0f, ground + 0.06f, 0.0f ) ) == 1 );
+	VENSURE( SpawnOne( physics, 1, Vec( -2.0f, ground + 0.1f, 0.0f ) ) == 1 );
+
+	StepFrames( physics, 180 );
+	VENSURE( ( Particle( physics, 0 )->flags & B3V_PARTICLE_RESTING ) != 0 );
+	VENSURE( ( Particle( physics, 1 )->flags & B3V_PARTICLE_RESTING ) != 0 );
+	b3Vec3 debrisStart = Particle( physics, 0 )->position;
+	b3Vec3 rockStart = Particle( physics, 1 )->position;
+
+	b3vTurbulence_SetGlobalWind( turbulence, Vec( 12.0f, 0.0f, 0.0f ) );
+	bool debrisWoke = false;
+	for ( int32_t i = 0; i < 60; ++i )
+	{
+		b3vPhysics_Step( physics, TIME_STEP );
+		debrisWoke = debrisWoke || ( Particle( physics, 0 )->flags & B3V_PARTICLE_RESTING ) == 0;
+		VENSURE( ( Particle( physics, 1 )->flags & B3V_PARTICLE_RESTING ) != 0 );
+	}
+
+	b3Vec3 debrisEnd = Particle( physics, 0 )->position;
+	b3Vec3 rockEnd = Particle( physics, 1 )->position;
+	printf( "    wind wake: debris moved %g, rock moved %g\n", debrisEnd.x - debrisStart.x,
+			b3Length( b3Sub( rockEnd, rockStart ) ) );
+	VENSURE( debrisWoke );
+	VENSURE( debrisEnd.x - debrisStart.x > 0.5f );
+	VENSURE( b3Length( b3Sub( rockEnd, rockStart ) ) < 1.0e-4f );
+
+	b3vPhysics_Destroy( physics );
+	b3vTurbulence_Destroy( turbulence );
+	b3vGeometry_Destroy( geometry );
+	return 0;
+}
+
 // P12
 
 static int32_t FindByTag( const b3vPhysics* physics, uint32_t tag )
@@ -1819,6 +1878,7 @@ int VortexelPhysicsTest( void )
 	VRUN_SUBTEST( DynamicColliderTest );
 	VRUN_SUBTEST( ManyColliderTest );
 	VRUN_SUBTEST( WakeUpTest );
+	VRUN_SUBTEST( WindWakeLightDebrisTest );
 	VRUN_SUBTEST( LifetimeTest );
 	VRUN_SUBTEST( ApiTest );
 	VRUN_SUBTEST( WeldAllocationFreeTest );

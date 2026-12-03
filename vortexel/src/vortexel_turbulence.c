@@ -1634,7 +1634,7 @@ static bool IsInsideGrid( const b3vTurbulence* t, b3Vec3 g )
 
 // Trilinear sample of the cell-centered velocity at grid coordinates inside the grid. The clamp covers only
 // the outer half cell, between the grid face and the first cell center.
-static b3Vec3 SampleCellVelocity( const b3vTurbulence* t, b3Vec3 g )
+static b3Vec3 SampleFluidVelocity( const b3vTurbulence* t, b3Vec3 g, int32_t ownerCell )
 {
 	int32_t base[3];
 	float fraction[3];
@@ -1645,18 +1645,123 @@ static b3Vec3 SampleCellVelocity( const b3vTurbulence* t, b3Vec3 g )
 		fraction[i] = x - (float)base[i];
 	}
 
-	float v[3][8];
+	int32_t corners[8];
+	bool allFluid = true;
 	for ( int32_t k = 0; k < 8; ++k )
 	{
-		b3Vec3 corner = t->velocity[CellIndex( t, base[0] + ( k & 1 ), base[1] + ( ( k >> 1 ) & 1 ),
-											   base[2] + ( ( k >> 2 ) & 1 ) )];
-		v[0][k] = corner.x;
-		v[1][k] = corner.y;
-		v[2][k] = corner.z;
+		corners[k] = CellIndex( t, base[0] + ( k & 1 ), base[1] + ( ( k >> 1 ) & 1 ), base[2] + ( ( k >> 2 ) & 1 ) );
+		allFluid = allFluid && IsSolidCell( t, corners[k] ) == false;
 	}
 
-	b3Vec3 result = { Trilinear( v[0], fraction ), Trilinear( v[1], fraction ), Trilinear( v[2], fraction ) };
-	return result;
+	if ( allFluid )
+	{
+		float v[3][8];
+		for ( int32_t k = 0; k < 8; ++k )
+		{
+			b3Vec3 corner = t->velocity[corners[k]];
+			v[0][k] = corner.x;
+			v[1][k] = corner.y;
+			v[2][k] = corner.z;
+		}
+
+		b3Vec3 result = { Trilinear( v[0], fraction ), Trilinear( v[1], fraction ), Trilinear( v[2], fraction ) };
+		return result;
+	}
+
+	b3Vec3 sum = b3Vec3_zero;
+	float weightSum = 0.0f;
+	for ( int32_t k = 0; k < 8; ++k )
+	{
+		if ( IsSolidCell( t, corners[k] ) )
+		{
+			continue;
+		}
+
+		float wx = ( k & 1 ) != 0 ? fraction[0] : 1.0f - fraction[0];
+		float wy = ( ( k >> 1 ) & 1 ) != 0 ? fraction[1] : 1.0f - fraction[1];
+		float wz = ( ( k >> 2 ) & 1 ) != 0 ? fraction[2] : 1.0f - fraction[2];
+		float weight = wx * wy * wz;
+		sum = b3MulAdd( sum, weight, t->velocity[corners[k]] );
+		weightSum += weight;
+	}
+
+	if ( weightSum > 1.0e-6f )
+	{
+		return b3MulSV( 1.0f / weightSum, sum );
+	}
+	return t->velocity[ownerCell];
+}
+
+static bool IsOpenCell( const b3vTurbulence* t, int32_t cell )
+{
+	return ( t->cellFlags[cell] & ( B3V_CELL_SOLID | B3V_CELL_INDOOR ) ) == 0u;
+}
+
+static b3Vec3 SampleCellVelocity( const b3vTurbulence* t, b3Vec3 g )
+{
+	int32_t owner[3];
+	for ( int32_t i = 0; i < 3; ++i )
+	{
+		owner[i] = b3vClampInt( (int32_t)floorf( Component( g, i ) ), 0, t->cells[i] - 1 );
+	}
+
+	int32_t cell = CellIndex( t, owner[0], owner[1], owner[2] );
+	uint32_t flags = t->cellFlags[cell];
+	if ( ( flags & B3V_CELL_SOLID ) == 0u )
+	{
+		return SampleFluidVelocity( t, g, cell );
+	}
+
+	if ( ( flags & B3V_CELL_INDOOR ) != 0u )
+	{
+		return b3Vec3_zero;
+	}
+
+	bool collider = ( flags & B3V_CELL_COLLIDER ) != 0u;
+	if ( owner[1] + 1 < t->cells[1] )
+	{
+		int32_t above = CellIndex( t, owner[0], owner[1] + 1, owner[2] );
+		if ( IsOpenCell( t, above ) )
+		{
+			b3Vec3 surface = { g.x, (float)( owner[1] + 1 ) + 0.5f, g.z };
+			return SampleFluidVelocity( t, surface, above );
+		}
+	}
+
+	if ( collider )
+	{
+		const int32_t offsets[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+		b3Vec3 sum = b3Vec3_zero;
+		int32_t count = 0;
+		for ( int32_t i = 0; i < 4; ++i )
+		{
+			int32_t x = owner[0] + offsets[i][0];
+			int32_t z = owner[2] + offsets[i][1];
+			if ( x < 0 || x >= t->cells[0] || z < 0 || z >= t->cells[2] )
+			{
+				continue;
+			}
+
+			int32_t neighbor = CellIndex( t, x, owner[1], z );
+			if ( IsOpenCell( t, neighbor ) )
+			{
+				sum = b3Add( sum, t->velocity[neighbor] );
+				count += 1;
+			}
+		}
+
+		if ( count > 0 )
+		{
+			return b3MulSV( 1.0f / (float)count, sum );
+		}
+
+		if ( b3LengthSquared( t->solidVelocity[cell] ) > 1.0e-6f )
+		{
+			return t->solidVelocity[cell];
+		}
+	}
+
+	return t->velocity[cell];
 }
 
 b3Vec3 b3vTurbulence_SampleWind( const b3vTurbulence* turbulence, b3Vec3 localPosition )

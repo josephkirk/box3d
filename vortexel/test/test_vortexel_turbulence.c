@@ -12,6 +12,7 @@
 #include "vortexel_test_helpers.h"
 #include "vortexel_test_macros.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -974,6 +975,85 @@ static int IndoorMaskTest( void )
 	return 0;
 }
 
+static bool CellFlagsAt( const b3vTurbulenceBufferView* view, b3Vec3 p, uint32_t mask )
+{
+	int32_t x = (int32_t)floorf( p.x ) - view->originCellX;
+	int32_t y = (int32_t)floorf( p.y ) - view->originCellY;
+	int32_t z = (int32_t)floorf( p.z ) - view->originCellZ;
+	return ( view->cellFlags[CellOf( view, x, y, z )] & mask ) == mask;
+}
+
+static int SurfaceAndColliderSamplingTest( void )
+{
+	b3AABB floorBox = { { -30.0f, -3.0f, -30.0f }, { 30.0f, 0.0f, 30.0f } };
+	TestBoxContext floorContext = TestMakeBoxContext( floorBox );
+	b3vGeometry* geometry = BuildScene( 84, 42, 84, TestBoxProvider, &floorContext );
+	VENSURE( geometry != NULL );
+
+	b3vDynamicCollider crate = b3vMakeBoxCollider( Vec( -5.5f, 0.5f, -5.5f ), b3Quat_identity, Vec( 0.45f, 0.45f, 0.45f ) );
+	crate.flags = B3V_COLLIDER_OCCLUDES_WIND;
+	b3vGeometry_SetColliders( geometry, &crate, 1 );
+
+	b3vTurbulenceDef def = SmallDef( 32, 16, 32 );
+	def.geometry = geometry;
+	def.globalWind = Vec( 8.0f, 0.0f, 0.0f );
+	b3vTurbulence* turbulence = b3vTurbulence_Create( &def );
+	VENSURE( turbulence != NULL );
+
+	b3vIndoorVolumeDef volume = { { 7.5f, 1.0f, 7.5f }, b3Quat_identity, { 2.5f, 2.0f, 2.5f }, 0.25f };
+	b3vTurbulence_SetIndoorVolumes( turbulence, &volume, 1 );
+
+	Run( turbulence, b3Pos_zero, 90 );
+
+	b3vTurbulenceBufferView view = b3vTurbulence_GetBufferView( turbulence );
+	b3Vec3 surfacePoint = { 0.5f, 0.15f, 2.5f };
+	b3Vec3 indoorPoint = { 7.5f, 0.15f, 7.5f };
+	b3Vec3 cratePoint = { -5.5f, 0.4f, -5.5f };
+	VENSURE( CellFlagsAt( &view, surfacePoint, B3V_CELL_SOLID ) );
+	VENSURE( CellFlagsAt( &view, indoorPoint, B3V_CELL_SOLID | B3V_CELL_INDOOR ) );
+	VENSURE( CellFlagsAt( &view, cratePoint, B3V_CELL_SOLID | B3V_CELL_COLLIDER ) );
+
+	b3Vec3 open = b3vTurbulence_SampleWind( turbulence, Vec( 0.5f, 3.5f, 2.5f ) );
+	b3Vec3 surface = b3vTurbulence_SampleWind( turbulence, surfacePoint );
+	b3Vec3 indoor = b3vTurbulence_SampleWind( turbulence, indoorPoint );
+	b3Vec3 atCrate = b3vTurbulence_SampleWind( turbulence, cratePoint );
+	printf( "    surface sampling: open %g, surface %g, indoor %g, crate %g\n", b3Length( open ),
+			b3Length( surface ), b3Length( indoor ), b3Length( atCrate ) );
+	VENSURE( open.x > 4.0f );
+	VENSURE( surface.x > 0.5f * b3Length( open ) );
+	VENSURE( b3Length( indoor ) == 0.0f );
+	VENSURE( atCrate.x > 0.25f * b3Length( open ) );
+
+	b3vTurbulence_Destroy( turbulence );
+	b3vGeometry_Destroy( geometry );
+
+	TestWallContext wall = ShelterWall();
+	geometry = BuildScene( 84, 42, 84, TestWallProvider, &wall );
+	VENSURE( geometry != NULL );
+	b3vTurbulenceDef shelterDef = ShelterDef( geometry );
+	shelterDef.globalWind = Vec( 8.0f, 0.0f, 0.0f );
+	turbulence = b3vTurbulence_Create( &shelterDef );
+	VENSURE( turbulence != NULL );
+
+	Run( turbulence, b3Pos_zero, 180 );
+
+	view = b3vTurbulence_GetBufferView( turbulence );
+	b3Vec3 insideWall = { 0.5f, 0.5f, 0.5f };
+	VENSURE( CellFlagsAt( &view, insideWall, B3V_CELL_SOLID ) );
+	float lee = b3Length( b3vTurbulence_SampleWind( turbulence, Vec( 1.5f, 0.5f, 0.5f ) ) );
+	float windward = b3Length( b3vTurbulence_SampleWind( turbulence, Vec( -9.5f, 0.5f, 12.5f ) ) );
+	float wallCore = b3Length( b3vTurbulence_SampleWind( turbulence, insideWall ) );
+	printf( "    wall sampling: leeward %g, open %g, inside wall %g\n", lee, windward, wallCore );
+	VENSURE( windward > 4.0f );
+	VENSURE( lee < 0.5f * windward );
+	VENSURE( wallCore == 0.0f );
+
+	b3vTurbulence_Destroy( turbulence );
+	b3vGeometry_Destroy( geometry );
+	VENSURE( b3vGetByteCount() == 0 );
+	return 0;
+}
+
 static int RecenteringTest( void )
 {
 	b3vTurbulenceDef def = SmallDef( 24, 16, 24 );
@@ -1510,6 +1590,7 @@ int VortexelTurbulenceTest( void )
 	VRUN_SUBTEST( ThinGeometrySolidTest );
 	VRUN_SUBTEST( DualMaskTest );
 	VRUN_SUBTEST( IndoorMaskTest );
+	VRUN_SUBTEST( SurfaceAndColliderSamplingTest );
 	VRUN_SUBTEST( RecenteringTest );
 	VRUN_SUBTEST( FallbackModeTest );
 	VRUN_SUBTEST( OutsideGridSampleTest );

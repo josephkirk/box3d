@@ -743,6 +743,72 @@ static void ApplyWakeOverreaction( const b3vPhysics* physics, b3vParticle* parti
 	particle->restTime = -def->wakeCooldown;
 }
 
+static float WakeJitter( const b3vPhysics* physics, int32_t index, uint32_t salt )
+{
+	uint32_t hash = b3vHashCombine( b3vHashCombine( physics->def.seed ^ salt, (uint32_t)index ), physics->stepCounter );
+	return (float)( hash >> 8 ) * ( 1.0f / 16777216.0f );
+}
+
+static b3Vec3 HorizontalPart( b3Vec3 v, b3Vec3 up )
+{
+	return b3MulSub( v, b3Dot( v, up ), up );
+}
+
+static void ApplyWindWake( const b3vPhysics* physics, const b3vParticleShape* shape, b3vParticle* particle, int32_t index )
+{
+	const b3vPhysicsDef* def = &physics->def;
+	b3Vec3 relative = b3Sub( physics->windCache[index], particle->linearVelocity );
+	float speed = b3Length( relative );
+	float drive = shape->windResponse / particle->scale * speed;
+	float grip = shape->friction * b3Length( def->gravity );
+	if ( !( drive > grip ) || !( speed > 1.0e-6f ) )
+	{
+		return;
+	}
+
+	float strength = b3vMinFloat( 1.0f, ( drive - grip ) / b3vMaxFloat( grip, 1.0e-6f ) + 0.5f );
+	b3Vec3 up = def->upAxis;
+	b3Vec3 horizontal = HorizontalPart( relative, up );
+	float horizontalLength = b3Length( horizontal );
+	b3Vec3 direction = horizontalLength > 1.0e-6f ? b3MulSV( 1.0f / horizontalLength, horizontal ) : b3Vec3_zero;
+	b3Vec3 axis = horizontalLength > 1.0e-6f ? b3Cross( up, direction ) : b3RotateVector( particle->rotation, b3Vec3_axisX );
+	float jitter = 0.8f + 0.4f * WakeJitter( physics, index, 0u );
+
+	b3Vec3 v = b3MulAdd( particle->linearVelocity, 0.1f * speed * strength, direction );
+	v = b3MulAdd( v, 0.25f * def->wakeLiftScale * speed * strength, up );
+	particle->linearVelocity = ClampLength( v, def->maxLinearSpeed );
+	particle->angularVelocity =
+		ClampLength( b3MulAdd( particle->angularVelocity, 0.25f * def->wakeSpin * strength * jitter, axis ), def->maxAngularSpeed );
+	ClearFlags( particle, B3V_PARTICLE_RESTING );
+	SetFlags( particle, B3V_PARTICLE_WOKEN );
+	particle->restTime = -def->wakeCooldown;
+}
+
+static b3Vec3 ThinAirAcceleration( const b3vPhysics* physics, const b3vParticle* particle, int32_t index, b3Vec3 relative,
+								   b3Vec3* angularAcceleration )
+{
+	const b3vPhysicsDef* def = &physics->def;
+	b3Vec3 up = def->upAxis;
+	b3Vec3 horizontal = HorizontalPart( relative, up );
+	float windSpeed = b3Length( horizontal );
+	*angularAcceleration = b3Vec3_zero;
+	if ( !( windSpeed > 1.0e-6f ) )
+	{
+		return b3Vec3_zero;
+	}
+
+	float descent = b3vMaxFloat( 0.0f, -b3Dot( particle->linearVelocity, up ) );
+	float glide = b3vMinFloat( def->wakeLiftScale * windSpeed * descent, 0.5f * b3Length( def->gravity ) );
+
+	b3Vec3 direction = b3MulSV( 1.0f / windSpeed, horizontal );
+	b3Vec3 pitch = b3Cross( up, direction );
+	float a = 2.0f * WakeJitter( physics, index, 0x9E3779B9u ) - 1.0f;
+	float b = 2.0f * WakeJitter( physics, index, 0x85EBCA6Bu ) - 1.0f;
+	float flutter = 0.5f * def->wakeSpin * windSpeed;
+	*angularAcceleration = b3MulSV( flutter, b3Add( b3MulSV( a, pitch ), b3MulSV( b, direction ) ) );
+	return b3MulSV( glide, up );
+}
+
 static void IntegrateVelocity( const b3vPhysics* physics, b3vParticle* particle, int32_t index, float subStep )
 {
 	const b3vPhysicsDef* def = &physics->def;
@@ -754,10 +820,17 @@ static void IntegrateVelocity( const b3vPhysics* physics, b3vParticle* particle,
 	if ( resting == false )
 	{
 		float drag = shape->windResponse / particle->scale;
-		b3Vec3 acceleration = b3MulAdd( def->gravity, drag, b3Sub( physics->windCache[index], particle->linearVelocity ) );
+		b3Vec3 relative = b3Sub( physics->windCache[index], particle->linearVelocity );
+		b3Vec3 acceleration = b3MulAdd( def->gravity, drag, relative );
+		b3Vec3 angularAcceleration = b3Vec3_zero;
+		if ( ( shape->flags & B3V_SHAPE_THIN ) != 0 && touching == false )
+		{
+			acceleration = b3Add( acceleration, ThinAirAcceleration( physics, particle, index, relative, &angularAcceleration ) );
+		}
 		b3Vec3 v = b3MulAdd( particle->linearVelocity, subStep, acceleration );
 		v = b3MulSV( 1.0f / ( 1.0f + subStep * def->linearDamping ), v );
-		b3Vec3 w = b3MulSV( 1.0f / ( 1.0f + subStep * def->angularDamping ), particle->angularVelocity );
+		b3Vec3 w = b3MulAdd( particle->angularVelocity, subStep, angularAcceleration );
+		w = b3MulSV( 1.0f / ( 1.0f + subStep * def->angularDamping ), w );
 		particle->linearVelocity = ClampLength( v, def->maxLinearSpeed );
 		particle->angularVelocity = ClampLength( w, def->maxAngularSpeed );
 	}
@@ -770,6 +843,10 @@ static void IntegrateVelocity( const b3vPhysics* physics, b3vParticle* particle,
 	if ( ( shape->flags & B3V_SHAPE_THIN ) != 0 && ( resting || touching ) && particle->restTime >= 0.0f )
 	{
 		ApplyWakeOverreaction( physics, particle, index );
+	}
+	else if ( ( shape->flags & B3V_SHAPE_THIN ) == 0 && resting && particle->restTime >= 0.0f )
+	{
+		ApplyWindWake( physics, shape, particle, index );
 	}
 }
 

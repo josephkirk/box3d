@@ -796,6 +796,96 @@ static int ApplyWindTest( void )
 	return NonFiniteWindTest();
 }
 
+static b3BodyId CreateLightCrate( b3WorldId world, b3Pos position )
+{
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	shapeDef.density = 1.0f;
+	shapeDef.baseMaterial.friction = 0.3f;
+	b3BoxHull hull = b3MakeBoxHull( 0.4f, 0.4f, 0.4f );
+	b3BodyId body = CreateBody( world, b3_dynamicBody, position, b3Quat_identity );
+	b3CreateHullShape( body, &shapeDef, &hull.base );
+	return body;
+}
+
+#define GROUND_LEAF_COUNT 12
+
+static int GroundWindAndLeavesTest( void )
+{
+	b3WorldId world = CreateTestWorld( (b3Vec3){ 0.0f, -10.0f, 0.0f } );
+	b3ShapeDef groundDef = b3DefaultShapeDef();
+	b3BoxHull groundHull = b3MakeBoxHull( 20.0f, 1.0f, 20.0f );
+	b3BodyId groundBody = CreateBody( world, b3_staticBody, (b3Pos){ 0.0f, -1.0f, 0.0f }, b3Quat_identity );
+	b3CreateHullShape( groundBody, &groundDef, &groundHull.base );
+
+	b3Pos openStart = { -4.5f, 0.4f, 3.5f };
+	b3Pos indoorStart = { 4.5f, 0.4f, -3.5f };
+	b3BodyId openCrate = CreateLightCrate( world, openStart );
+	b3BodyId indoorCrate = CreateLightCrate( world, indoorStart );
+
+	b3vSystemDef def = MakeSmallSystemDef( world );
+	def.turbulence.cellCountX = 24;
+	def.turbulence.cellCountY = 12;
+	def.turbulence.cellCountZ = 24;
+	def.turbulence.globalWind = (b3Vec3){ 8.0f, 0.0f, 0.0f };
+	def.applyWindToBodies = true;
+	b3vSystem* system = b3vSystem_Create( &def );
+	VENSURE( system != NULL );
+
+	b3vIndoorVolumeDef volume = { { 4.5f, 1.0f, -3.5f }, b3Quat_identity, { 1.5f, 1.5f, 1.5f }, 0.25f };
+	b3vTurbulence_SetIndoorVolumes( b3vSystem_GetTurbulence( system ), &volume, 1 );
+
+	b3vPhysics* physics = b3vSystem_GetPhysics( system );
+	b3vParticleShape leaf = b3vMakeLeafQuadShape( 0.1f, 0.15f, 0.005f );
+	int32_t leafIndex = b3vPhysics_AddShape( physics, &leaf );
+	VENSURE( leafIndex >= 0 );
+	b3vParticleDef leaves[GROUND_LEAF_COUNT];
+	for ( int32_t i = 0; i < GROUND_LEAF_COUNT; ++i )
+	{
+		leaves[i] = b3vDefaultParticleDef();
+		leaves[i].position = (b3Pos){ -4.5f + 0.5f * (float)( i % 4 ), 0.1f, -2.5f - 0.5f * (float)( i / 4 ) };
+		leaves[i].shapeIndex = leafIndex;
+	}
+	VENSURE( b3vPhysics_Spawn( physics, leaves, GROUND_LEAF_COUNT ) == GROUND_LEAF_COUNT );
+
+	b3Pos focus = { 0.0f, 2.0f, 0.0f };
+	int32_t wokenLeaves = 0;
+	for ( int32_t frame = 0; frame < 120; ++frame )
+	{
+		b3World_Step( world, 1.0f / 60.0f, 4 );
+		b3vSystem_Step( system, focus, 1.0f / 60.0f );
+		b3vPhysicsStats stats = b3vPhysics_GetStats( physics );
+		wokenLeaves += stats.wakeUps;
+	}
+
+	int32_t count = 0;
+	const b3vParticle* particles = b3vPhysics_GetParticles( physics, &count );
+	VENSURE( count == GROUND_LEAF_COUNT );
+	float leafDrift = 0.0f;
+	for ( int32_t i = 0; i < count; ++i )
+	{
+		leafDrift += particles[i].position.x - ( -4.5f + 0.5f * (float)( i % 4 ) );
+	}
+	leafDrift /= (float)count;
+
+	b3Vec3 openMove = b3SubPos( b3Body_GetPosition( openCrate ), openStart );
+	b3Vec3 indoorMove = b3SubPos( b3Body_GetPosition( indoorCrate ), indoorStart );
+	b3Vec3 openWind = b3vSystem_SampleWind( system, b3Body_GetPosition( openCrate ) );
+	b3Vec3 indoorWind = b3vSystem_SampleWind( system, b3Body_GetPosition( indoorCrate ) );
+	printf( "    ground wind: open crate moved %g (wind %g), indoor crate moved %g (wind %g), leaf drift %g, wake-ups %d\n",
+			openMove.x, openWind.x, b3Length( indoorMove ), b3Length( indoorWind ), leafDrift, wokenLeaves );
+	VENSURE( openWind.x > 2.0f );
+	VENSURE( openMove.x > 0.5f );
+	VENSURE( b3Length( indoorWind ) < 0.1f );
+	VENSURE( fabsf( indoorMove.x ) < 0.05f && fabsf( indoorMove.z ) < 0.05f );
+	VENSURE( wokenLeaves > 0 );
+	VENSURE( leafDrift > 0.25f );
+
+	b3vSystem_Destroy( system );
+	b3DestroyWorld( world );
+	VENSURE( b3vGetByteCount() == 0 );
+	return 0;
+}
+
 #define SAMPLE_RECORD_CAPACITY 16
 
 typedef struct SampleRecorder
@@ -1955,6 +2045,8 @@ int VortexelIntegrationTest( void )
 	VRUN_SUBTEST( FullPipelineTest );
 	VENSURE( b3vGetByteCount() == 0 );
 	VRUN_SUBTEST( ApplyWindTest );
+	VENSURE( b3vGetByteCount() == 0 );
+	VRUN_SUBTEST( GroundWindAndLeavesTest );
 	VENSURE( b3vGetByteCount() == 0 );
 	VRUN_SUBTEST( ModuleFlagsTest );
 	VENSURE( b3vGetByteCount() == 0 );
