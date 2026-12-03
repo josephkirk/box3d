@@ -72,6 +72,7 @@ struct b3vBridge
 	uint64_t nextTicket;
 	b3vBridgeStats stats;
 	int32_t maxMeshBvhTop;
+	int32_t hullFanEdge;
 };
 
 typedef enum CollectMode
@@ -601,50 +602,76 @@ static bool EmitHull( SliceContext* slice, const b3HullData* hull, b3Transform c
 
 	while ( region->faceIndex < hull->faceCount )
 	{
-		if ( Spend( slice ) == false )
-		{
-			return false;
-		}
-
 		int32_t first = (int32_t)faces[region->faceIndex].edge;
-		b3AABB faceBox = EmptyBox();
-		int32_t edge = first;
-		int32_t guard = 0;
-		do
+		int32_t edge;
+		if ( region->fanTriangle == 0 )
 		{
-			faceBox = AddPoint( faceBox, points[edges[edge].origin] );
-			edge = (int32_t)edges[edge].next;
-			guard += 1;
-		}
-		while ( edge != first && guard < hull->edgeCount );
-
-		if ( Overlaps( faceBox, box ) )
-		{
-			b3Vec3 normal = planes[region->faceIndex].normal;
-			b3Vec3 origin = points[edges[first].origin];
-			edge = (int32_t)edges[first].next;
-			for ( int32_t k = 0; k < region->fanTriangle; ++k )
+			if ( Spend( slice ) == false )
 			{
+				return false;
+			}
+
+			b3AABB faceBox = EmptyBox();
+			edge = first;
+			int32_t guard = 0;
+			do
+			{
+				faceBox = AddPoint( faceBox, points[edges[edge].origin] );
 				edge = (int32_t)edges[edge].next;
+				guard += 1;
+			}
+			while ( edge != first && guard < hull->edgeCount );
+
+			if ( Overlaps( faceBox, box ) == false )
+			{
+				region->faceIndex += 1;
+				region->fanTriangle = 0;
+				slice->bridge->hullFanEdge = -1;
+				continue;
 			}
 
-			while ( (int32_t)edges[edge].next != first )
+			edge = (int32_t)edges[first].next;
+			slice->bridge->hullFanEdge = edge;
+		}
+		else
+		{
+			edge = slice->bridge->hullFanEdge;
+			if ( edge < 0 || edge >= hull->edgeCount )
 			{
-				int32_t next = (int32_t)edges[edge].next;
-				b3Vec3 b = points[edges[edge].origin];
-				b3Vec3 c = points[edges[next].origin];
-				bool swap = b3Dot( b3Cross( b3Sub( b, origin ), b3Sub( c, origin ) ), normal ) < 0.0f;
-				if ( Emit( slice, childTransform, origin, swap ? c : b, swap ? b : c ) == false )
+				edge = (int32_t)edges[first].next;
+				for ( int32_t k = 0; k < region->fanTriangle; ++k )
 				{
-					return false;
+					edge = (int32_t)edges[edge].next;
 				}
-				region->fanTriangle += 1;
-				edge = next;
+				slice->bridge->hullFanEdge = edge;
 			}
+		}
+
+		b3Vec3 normal = planes[region->faceIndex].normal;
+		b3Vec3 origin = points[edges[first].origin];
+		while ( (int32_t)edges[edge].next != first )
+		{
+			if ( region->fanTriangle > 0 && Spend( slice ) == false )
+			{
+				return false;
+			}
+
+			int32_t next = (int32_t)edges[edge].next;
+			b3Vec3 b = points[edges[edge].origin];
+			b3Vec3 c = points[edges[next].origin];
+			bool swap = b3Dot( b3Cross( b3Sub( b, origin ), b3Sub( c, origin ) ), normal ) < 0.0f;
+			if ( Emit( slice, childTransform, origin, swap ? c : b, swap ? b : c ) == false )
+			{
+				return false;
+			}
+			region->fanTriangle += 1;
+			edge = next;
+			slice->bridge->hullFanEdge = edge;
 		}
 
 		region->faceIndex += 1;
 		region->fanTriangle = 0;
+		slice->bridge->hullFanEdge = -1;
 	}
 	return true;
 }
@@ -867,6 +894,7 @@ static void StartRegion( SliceContext* slice, b3AABB localBounds, b3vTriangleCur
 	region->written = 0;
 	region->padding = 0;
 	ResetSubcursor( region );
+	slice->bridge->hullFanEdge = -1;
 
 	cursor->state[0] = region->ticket;
 	cursor->state[1] = 0;
@@ -968,6 +996,7 @@ b3vBridge* b3vBridge_Create( const b3vBridgeDef* def )
 	}
 
 	ResetSubcursor( bridge->region );
+	bridge->hullFanEdge = -1;
 	return bridge;
 }
 
@@ -1050,6 +1079,7 @@ int32_t b3vBridge_ProvideTriangles( b3AABB localBounds, b3vTriangleCursor* curso
 
 		region->shapeIdx += 1;
 		ResetSubcursor( region );
+		bridge->hullFanEdge = -1;
 	}
 
 	cursor->state[1] = (uint64_t)(uint32_t)region->shapeIdx | ( (uint64_t)(uint32_t)region->written << 32 );
@@ -1089,10 +1119,50 @@ int32_t b3vBridge_GetMaxMeshBvhTop( const struct b3vBridge* bridge )
 	return bridge != NULL ? bridge->maxMeshBvhTop : 0;
 }
 
-static b3Pos BoxCenter( b3AABB box )
+static b3AABB LocalShapeAABB( const b3vBridge* bridge, b3ShapeId shapeId, b3WorldTransform transform )
 {
-	b3Vec3 half = b3MulSV( 0.5f, b3Sub( box.upperBound, box.lowerBound ) );
-	return b3OffsetPos( b3ToPos( box.lowerBound ), half );
+	b3Transform localTransform;
+	localTransform.p = b3SubPos( transform.p, bridge->def.anchor );
+	localTransform.q = transform.q;
+
+	switch ( b3Shape_GetType( shapeId ) )
+	{
+		case b3_sphereShape:
+		{
+			b3Sphere sphere = b3Shape_GetSphere( shapeId );
+			return b3ComputeSphereAABB( &sphere, localTransform );
+		}
+
+		case b3_capsuleShape:
+		{
+			b3Capsule capsule = b3Shape_GetCapsule( shapeId );
+			return b3ComputeCapsuleAABB( &capsule, localTransform );
+		}
+
+		case b3_hullShape:
+			return b3ComputeHullAABB( b3Shape_GetHull( shapeId ), localTransform );
+
+		case b3_meshShape:
+		{
+			b3Mesh mesh = b3Shape_GetMesh( shapeId );
+			return b3ComputeMeshAABB( mesh.data, localTransform, mesh.scale );
+		}
+
+		case b3_heightShape:
+			return b3ComputeHeightFieldAABB( b3Shape_GetHeightField( shapeId ), localTransform );
+
+		case b3_compoundShape:
+			return b3ComputeCompoundAABB( b3Shape_GetCompound( shapeId ), localTransform );
+
+		default:
+		{
+			b3AABB world = b3Shape_GetAABB( shapeId );
+			b3AABB local;
+			local.lowerBound = b3SubPos( b3ToPos( world.lowerBound ), bridge->def.anchor );
+			local.upperBound = b3SubPos( b3ToPos( world.upperBound ), bridge->def.anchor );
+			return local;
+		}
+	}
 }
 
 static b3vDynamicCollider MakeCollider( const b3vBridge* bridge, b3ShapeId shapeId )
@@ -1105,6 +1175,8 @@ static b3vDynamicCollider MakeCollider( const b3vBridge* bridge, b3ShapeId shape
 	bool isStatic = b3Body_GetType( bodyId ) == b3_staticBody;
 	bool thin = isStatic && ( b3Shape_GetFilter( shapeId ).categoryBits & bridge->def.thinCategoryBits ) != 0;
 	b3Pos worldCenter;
+	b3Vec3 localCenter = b3Vec3_zero;
+	bool hasLocalCenter = false;
 	collider.rotation = b3Quat_identity;
 
 	switch ( b3Shape_GetType( shapeId ) )
@@ -1144,15 +1216,17 @@ static b3vDynamicCollider MakeCollider( const b3vBridge* bridge, b3ShapeId shape
 
 		default:
 		{
-			b3AABB box = b3Shape_GetAABB( shapeId );
-			worldCenter = BoxCenter( box );
+			b3AABB localBox = LocalShapeAABB( bridge, shapeId, transform );
+			localCenter = b3Lerp( localBox.lowerBound, localBox.upperBound, 0.5f );
+			hasLocalCenter = true;
+			worldCenter = b3vToWorld( bridge->def.anchor, localCenter );
 			collider.type = (uint32_t)b3v_colliderBox;
-			collider.halfExtents = b3MulSV( 0.5f, b3Sub( box.upperBound, box.lowerBound ) );
+			collider.halfExtents = b3MulSV( 0.5f, b3Sub( localBox.upperBound, localBox.lowerBound ) );
 			break;
 		}
 	}
 
-	collider.center = b3SubPos( worldCenter, bridge->def.anchor );
+	collider.center = hasLocalCenter ? localCenter : b3SubPos( worldCenter, bridge->def.anchor );
 	if ( isStatic == false )
 	{
 		collider.linearVelocity = b3Body_GetWorldPointVelocity( bodyId, worldCenter );
@@ -1189,15 +1263,23 @@ int32_t b3vBridge_ApplyWind( b3vBridge* bridge, b3AABB localBounds, b3vWindSampl
 	}
 
 	int32_t count = CollectSorted( bridge, localBounds, bridge->def.windFilter, collectWind, bridge->shapeScratch );
+	int32_t applied = 0;
 	for ( int32_t i = 0; i < count; ++i )
 	{
 		b3ShapeId shapeId = bridge->shapeScratch[i];
-		b3Pos center = BoxCenter( b3Shape_GetAABB( shapeId ) );
-		b3Vec3 wind = sampleFcn( b3SubPos( center, bridge->def.anchor ), sampleContext );
+		b3WorldTransform transform = b3Body_GetTransform( b3Shape_GetBody( shapeId ) );
+		b3AABB localBox = LocalShapeAABB( bridge, shapeId, transform );
+		b3Vec3 localCenter = b3Lerp( localBox.lowerBound, localBox.upperBound, 0.5f );
+		b3Vec3 wind = sampleFcn( localCenter, sampleContext );
+		if ( b3IsValidVec3( wind ) == false )
+		{
+			continue;
+		}
 		b3Shape_ApplyWind( shapeId, wind, bridge->def.windDrag, bridge->def.windLift, bridge->def.windMaxSpeed,
 						   bridge->def.wakeOnWind );
+		applied += 1;
 	}
-	return count;
+	return applied;
 }
 
 b3Pos b3vBridge_GetAnchor( const b3vBridge* bridge )

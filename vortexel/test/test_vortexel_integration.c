@@ -230,6 +230,8 @@ static int BridgeTrianglesTest( void )
 }
 
 #if defined( BOX3D_DOUBLE_PRECISION )
+static int BridgeLargeWorldOffsetTest( void );
+
 static int BridgeLargeWorldTest( void )
 {
 	b3Pos anchor = { 1.0e6, 0.0, 1.0e6 };
@@ -266,7 +268,7 @@ static int BridgeLargeWorldTest( void )
 	b3DestroyWorld( world );
 	b3DestroyMesh( meshData );
 	VENSURE( b3vGetByteCount() == 0 );
-	return 0;
+	return BridgeLargeWorldOffsetTest();
 }
 #endif
 
@@ -758,6 +760,8 @@ static b3Vec3 ConstantWind( b3Vec3 localPosition, void* context )
 	return *(const b3Vec3*)context;
 }
 
+static int NonFiniteWindTest( void );
+
 static int ApplyWindTest( void )
 {
 	float half = 0.0f;
@@ -786,6 +790,259 @@ static int ApplyWindTest( void )
 	VENSURE( b3vBridge_ApplyWind( bridge, LocalBox( b3Vec3_zero, extent ), ConstantWind, &wind ) == 1 );
 	b3World_Step( world, 1.0f / 60.0f, 4 );
 	VENSURE( b3Body_GetLinearVelocity( dynamicBody ).z > 0.0f );
+	b3vBridge_Destroy( bridge );
+	b3DestroyWorld( world );
+	VENSURE( b3vGetByteCount() == 0 );
+	return NonFiniteWindTest();
+}
+
+#define SAMPLE_RECORD_CAPACITY 16
+
+typedef struct SampleRecorder
+{
+	b3Vec3 positions[SAMPLE_RECORD_CAPACITY];
+	int32_t count;
+	int32_t invalidEvery;
+} SampleRecorder;
+
+static float MakeInfinity( void )
+{
+	volatile float big = FLT_MAX;
+	return big * 2.0f;
+}
+
+static b3Vec3 RecordSample( b3Vec3 localPosition, void* context )
+{
+	SampleRecorder* recorder = (SampleRecorder*)context;
+	int32_t index = recorder->count;
+	if ( index < SAMPLE_RECORD_CAPACITY )
+	{
+		recorder->positions[index] = localPosition;
+	}
+	recorder->count += 1;
+
+	b3Vec3 wind = { 6.0f, 0.0f, 0.0f };
+	if ( recorder->invalidEvery > 0 )
+	{
+		int32_t phase = index % recorder->invalidEvery;
+		if ( phase == 0 )
+		{
+			wind.x = NAN;
+		}
+		else if ( phase == 1 )
+		{
+			wind.y = MakeInfinity();
+		}
+		else if ( phase == 2 )
+		{
+			wind.z = -MakeInfinity();
+		}
+	}
+	return wind;
+}
+
+static b3Vec3 BoxMiddle( b3AABB box )
+{
+	return b3Lerp( box.lowerBound, box.upperBound, 0.5f );
+}
+
+static b3Vec3 BoxHalf( b3AABB box )
+{
+	return b3MulSV( 0.5f, b3Sub( box.upperBound, box.lowerBound ) );
+}
+
+#if defined( BOX3D_DOUBLE_PRECISION )
+static bool RecordedNear( const SampleRecorder* recorder, b3Vec3 expected, float tolerance )
+{
+	int32_t count = b3vMinInt( recorder->count, SAMPLE_RECORD_CAPACITY );
+	for ( int32_t i = 0; i < count; ++i )
+	{
+		if ( NearVec3( recorder->positions[i], expected, tolerance ) )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool ColliderNear( const b3vDynamicCollider* colliders, int32_t count, b3ShapeId shapeId, b3Vec3 center,
+						  b3Vec3 halfExtents, float tolerance )
+{
+	const b3vDynamicCollider* collider = FindCollider( colliders, count, shapeId );
+	return collider != NULL && NearVec3( collider->center, center, tolerance ) &&
+		   NearVec3( collider->halfExtents, halfExtents, tolerance );
+}
+
+static int BridgeLargeWorldOffsetTest( void )
+{
+	b3Pos anchor = { 1.0e6, 0.0, 1.0e6 };
+	uint64_t thinBit = 0x10u;
+	float tolerance = 1.0e-4f;
+	b3WorldId world = CreateTestWorld( b3Vec3_zero );
+	b3ShapeDef thinDef = b3DefaultShapeDef();
+	thinDef.filter.categoryBits = thinBit;
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	shapeDef.filter.categoryBits = 0x1u;
+	b3Vec3 unitScale = { 1.0f, 1.0f, 1.0f };
+
+	b3Vec3 meshOffset = { 10.01f, 0.02f, -0.03f };
+	b3Vec3 compoundOffset = { 20.01f, 0.02f, -0.03f };
+	b3Vec3 gridOffset = { 30.01f, 0.02f, -0.03f };
+	b3Vec3 movingMeshOffset = { -10.01f, 1.02f, -0.03f };
+	b3Vec3 capsuleOffset = { -20.01f, 1.02f, 0.03f };
+	b3Vec3 hullOffset = { 0.01f, 2.02f, -10.03f };
+
+	b3MeshData* meshData = b3CreateBoxMesh( b3Vec3_zero, (b3Vec3){ 0.5f, 0.25f, 0.4f }, false );
+	b3BodyId meshBody = CreateBody( world, b3_staticBody, b3OffsetPos( anchor, meshOffset ), b3Quat_identity );
+	b3ShapeId meshShape = b3CreateMeshShape( meshBody, &thinDef, meshData, unitScale );
+	b3AABB meshBox = b3ComputeMeshAABB( meshData, b3Transform_identity, unitScale );
+
+	b3BoxHull childHull = b3MakeBoxHull( 0.3f, 0.2f, 0.1f );
+	b3SurfaceMaterial material = b3DefaultSurfaceMaterial();
+	b3CompoundHullDef hullDef = { 0 };
+	hullDef.hull = &childHull.base;
+	hullDef.transform = b3Transform_identity;
+	hullDef.transform.p = (b3Vec3){ 0.25f, 0.0f, 0.0f };
+	hullDef.material = material;
+	b3CompoundDef compoundDef = { 0 };
+	compoundDef.hulls = &hullDef;
+	compoundDef.hullCount = 1;
+	b3CompoundData* compound = b3CreateCompound( &compoundDef );
+	VENSURE( compound != NULL );
+	b3BodyId compoundBody = CreateBody( world, b3_staticBody, b3OffsetPos( anchor, compoundOffset ), b3Quat_identity );
+	b3ShapeId compoundShape = b3CreateBakedCompoundShape( compoundBody, &thinDef, compound );
+	b3AABB compoundBox = b3ComputeCompoundAABB( compound, b3Transform_identity );
+
+	b3HeightFieldData* grid = b3CreateGrid( 5, 5, (b3Vec3){ 0.5f, 1.0f, 0.5f }, false );
+	b3BodyId gridBody = CreateBody( world, b3_staticBody, b3OffsetPos( anchor, gridOffset ), b3Quat_identity );
+	b3ShapeId gridShape = b3CreateHeightFieldShape( gridBody, &thinDef, grid );
+	b3AABB gridBox = b3ComputeHeightFieldAABB( grid, b3Transform_identity );
+
+	b3BodyId movingMeshBody =
+		CreateBody( world, b3_dynamicBody, b3OffsetPos( anchor, movingMeshOffset ), b3Quat_identity );
+	b3ShapeId movingMeshShape = b3CreateMeshShape( movingMeshBody, &shapeDef, meshData, unitScale );
+
+	b3Capsule capsule = { { -0.3f, 0.0f, 0.0f }, { 0.5f, 0.0f, 0.0f }, 0.1f };
+	b3BodyId capsuleBody = CreateBody( world, b3_dynamicBody, b3OffsetPos( anchor, capsuleOffset ), b3Quat_identity );
+	b3ShapeId capsuleShape = b3CreateCapsuleShape( capsuleBody, &shapeDef, &capsule );
+	b3AABB capsuleBox = b3ComputeCapsuleAABB( &capsule, b3Transform_identity );
+
+	b3BoxHull hull = b3MakeBoxHull( 0.2f, 0.3f, 0.4f );
+	b3BodyId hullBody = CreateBody( world, b3_dynamicBody, b3OffsetPos( anchor, hullOffset ), b3Quat_identity );
+	b3ShapeId hullShape = b3CreateHullShape( hullBody, &shapeDef, &hull.base );
+	b3AABB hullBox = b3ComputeHullAABB( &hull.base, b3Transform_identity );
+
+	b3vBridgeDef bridgeDef = MakeBridgeDef( world, anchor );
+	bridgeDef.thinCategoryBits = thinBit;
+	b3vBridge* bridge = b3vBridge_Create( &bridgeDef );
+	VENSURE( bridge != NULL );
+
+	b3Vec3 everywhere = { 100.0f, 100.0f, 100.0f };
+	b3AABB all = LocalBox( b3Vec3_zero, everywhere );
+	b3vDynamicCollider colliders[16];
+	int32_t count = b3vBridge_GatherColliders( bridge, all, colliders, 16 );
+	VENSURE( count == 6 );
+	VENSURE( ColliderNear( colliders, count, meshShape, b3Add( meshOffset, BoxMiddle( meshBox ) ), BoxHalf( meshBox ),
+						   tolerance ) );
+	VENSURE( ColliderNear( colliders, count, compoundShape, b3Add( compoundOffset, BoxMiddle( compoundBox ) ),
+						   BoxHalf( compoundBox ), tolerance ) );
+	VENSURE( ColliderNear( colliders, count, gridShape, b3Add( gridOffset, BoxMiddle( gridBox ) ), BoxHalf( gridBox ),
+						   tolerance ) );
+	VENSURE( ColliderNear( colliders, count, movingMeshShape, b3Add( movingMeshOffset, BoxMiddle( meshBox ) ),
+						   BoxHalf( meshBox ), tolerance ) );
+	const b3vDynamicCollider* capsuleCollider = FindCollider( colliders, count, capsuleShape );
+	VENSURE( capsuleCollider != NULL &&
+			 NearVec3( capsuleCollider->center, b3Add( capsuleOffset, BoxMiddle( capsuleBox ) ), tolerance ) );
+	const b3vDynamicCollider* hullCollider = FindCollider( colliders, count, hullShape );
+	VENSURE( hullCollider != NULL &&
+			 NearVec3( hullCollider->center, b3Add( hullOffset, BoxMiddle( hullBox ) ), tolerance ) );
+
+	b3Vec3 snapped = { 1.0e6f + meshOffset.x, meshOffset.y, 1.0e6f + meshOffset.z };
+	VENSURE( fabs( (double)snapped.x - ( 1.0e6 + (double)meshOffset.x ) ) > 10.0 * (double)tolerance );
+
+	SampleRecorder recorder;
+	memset( &recorder, 0, sizeof( recorder ) );
+	VENSURE( b3vBridge_ApplyWind( bridge, all, RecordSample, &recorder ) == 3 );
+	VENSURE( recorder.count == 3 );
+	VENSURE( RecordedNear( &recorder, b3Add( movingMeshOffset, BoxMiddle( meshBox ) ), tolerance ) );
+	VENSURE( RecordedNear( &recorder, b3Add( capsuleOffset, BoxMiddle( capsuleBox ) ), tolerance ) );
+	VENSURE( RecordedNear( &recorder, b3Add( hullOffset, BoxMiddle( hullBox ) ), tolerance ) );
+
+	b3vBridge_Destroy( bridge );
+	b3DestroyWorld( world );
+	b3DestroyCompound( compound );
+	b3DestroyHeightField( grid );
+	b3DestroyMesh( meshData );
+	VENSURE( b3vGetByteCount() == 0 );
+	return 0;
+}
+#endif
+
+static int NonFiniteWindTest( void )
+{
+	b3WorldId world = CreateTestWorld( b3Vec3_zero );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	shapeDef.density = 1.0f;
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	b3BodyId bodies[4];
+	for ( int32_t i = 0; i < 4; ++i )
+	{
+		bodies[i] = CreateBody( world, b3_dynamicBody, (b3Pos){ 3.0f * (float)i, 1.0f, 0.0f }, b3Quat_identity );
+		b3CreateHullShape( bodies[i], &shapeDef, &box.base );
+	}
+
+	b3vBridgeDef bridgeDef = MakeBridgeDef( world, b3Pos_zero );
+	b3vBridge* bridge = b3vBridge_Create( &bridgeDef );
+	VENSURE( bridge != NULL );
+	b3Vec3 extent = { 20.0f, 20.0f, 20.0f };
+	b3AABB all = LocalBox( b3Vec3_zero, extent );
+
+	SampleRecorder recorder;
+	memset( &recorder, 0, sizeof( recorder ) );
+	recorder.invalidEvery = 4;
+	for ( int32_t step = 0; step < 30; ++step )
+	{
+		recorder.count = 0;
+		VENSURE( b3vBridge_ApplyWind( bridge, all, RecordSample, &recorder ) == 1 );
+		VENSURE( recorder.count == 4 );
+		b3World_Step( world, 1.0f / 60.0f, 4 );
+	}
+
+	int32_t moving = 0;
+	for ( int32_t i = 0; i < 4; ++i )
+	{
+		b3Vec3 v = b3Body_GetLinearVelocity( bodies[i] );
+		b3Vec3 w = b3Body_GetAngularVelocity( bodies[i] );
+		b3Pos p = b3Body_GetPosition( bodies[i] );
+		VENSURE( b3IsValidVec3( v ) && b3IsValidVec3( w ) && b3IsValidPosition( p ) );
+		if ( v.x != 0.0f || v.y != 0.0f || v.z != 0.0f )
+		{
+			VENSURE( v.x > 0.0f && fabsf( v.y ) < 1.0e-3f && fabsf( v.z ) < 1.0e-3f );
+			moving += 1;
+		}
+	}
+	VENSURE( moving == 1 );
+
+	recorder.invalidEvery = 1;
+	recorder.count = 0;
+	VENSURE( b3vBridge_ApplyWind( bridge, all, RecordSample, &recorder ) == 0 && recorder.count == 4 );
+
+	b3vBridgeDef badDef = bridgeDef;
+	badDef.windDrag = NAN;
+	VENSURE( b3vComputeBridgeMemory( &badDef ) < 0 && b3vBridge_Create( &badDef ) == NULL );
+	badDef = bridgeDef;
+	badDef.windLift = MakeInfinity();
+	VENSURE( b3vComputeBridgeMemory( &badDef ) < 0 && b3vBridge_Create( &badDef ) == NULL );
+	badDef = bridgeDef;
+	badDef.windMaxSpeed = -1.0f;
+	VENSURE( b3vComputeBridgeMemory( &badDef ) < 0 && b3vBridge_Create( &badDef ) == NULL );
+	badDef = bridgeDef;
+	badDef.anchor.y = MakeInfinity();
+	VENSURE( b3vComputeBridgeMemory( &badDef ) < 0 && b3vBridge_Create( &badDef ) == NULL );
+	badDef = bridgeDef;
+	badDef.anchor.z = NAN;
+	VENSURE( b3vComputeBridgeMemory( &badDef ) < 0 && b3vBridge_Create( &badDef ) == NULL );
+
 	b3vBridge_Destroy( bridge );
 	b3DestroyWorld( world );
 	VENSURE( b3vGetByteCount() == 0 );
@@ -1147,6 +1404,34 @@ static int MemoryLimitsTest( void )
 	limited.internalValue = 0;
 	VENSURE( b3vComputeSystemMemory( &limited ).totalBytes < 0 );
 	VENSURE( b3vSystem_Create( NULL ) == NULL );
+
+	float infinity = MakeInfinity();
+	float radii[3] = { infinity, -infinity, NAN };
+	for ( int32_t i = 0; i < 3; ++i )
+	{
+		limited = def;
+		limited.colliderGatherRadius = radii[i];
+		VENSURE( RejectsWithoutAllocation( &limited ) );
+		limited = def;
+		limited.windBodyRadius = radii[i];
+		VENSURE( RejectsWithoutAllocation( &limited ) );
+		limited = def;
+		limited.anchor.x = radii[i];
+		VENSURE( RejectsWithoutAllocation( &limited ) );
+		limited = def;
+		limited.anchor.y = radii[i];
+		VENSURE( RejectsWithoutAllocation( &limited ) );
+		limited = def;
+		limited.anchor.z = radii[i];
+		VENSURE( RejectsWithoutAllocation( &limited ) );
+	}
+	limited = def;
+	limited.colliderGatherRadius = 0.0f;
+	limited.windBodyRadius = 0.0f;
+	system = b3vSystem_Create( &limited );
+	VENSURE( system != NULL );
+	b3vSystem_Destroy( system );
+	VENSURE( b3vGetByteCount() == 0 );
 
 	b3vBridgeDef bridgeDef = MakeBridgeDef( world, b3Pos_zero );
 	bridgeDef.shapeScratchCapacity = 0;
@@ -1588,6 +1873,61 @@ static int BridgeResumeBudgetTest( void )
 	return 0;
 }
 
+static int BridgeResumeCylinderTest( void )
+{
+	b3WorldId world = CreateTestWorld( b3Vec3_zero );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3HullData* cylinder = b3CreateCylinder( 2.0f, 1.0f, 0.0f, 16 );
+	VENSURE( cylinder != NULL );
+	b3BodyId body = CreateBody( world, b3_staticBody, (b3Pos){ 1.0f, 1.5f, -2.0f }, b3Quat_identity );
+	b3CreateHullShape( body, &shapeDef, cylinder );
+
+	b3vBridgeDef bridgeDef = MakeBridgeDef( world, b3Pos_zero );
+	b3vBridge* bridge = b3vBridge_Create( &bridgeDef );
+	VENSURE( bridge != NULL );
+	b3Vec3 extent = { 3.0f, 3.0f, 3.0f };
+	b3AABB box = LocalBox( (b3Vec3){ 1.0f, 1.5f, -2.0f }, extent );
+
+	GatherRun single = GatherSingle( bridge, box, s_reference );
+	VENSURE( single.done && single.calls == 1 && single.badCalls == 0 );
+	VENSURE( single.count >= 2 * 14 + 16 );
+
+	int32_t setup = 1 + 1;
+	int32_t capacities[4] = { 1, INTEGRATION_MAX_TRIANGLES, INTEGRATION_MAX_TRIANGLES, 1 };
+	int32_t budgets[4] = { INTEGRATION_HUGE_BUDGET, setup + 2, setup + 1, setup + 1 };
+	for ( int32_t c = 0; c < 4; ++c )
+	{
+		memset( s_sliced, 0, sizeof( s_sliced ) );
+		GatherRun sliced = Gather( bridge, box, s_sliced, INTEGRATION_MAX_TRIANGLES, capacities[c], budgets[c], 1 );
+		VENSURE( sliced.done && sliced.badCalls == 0 && sliced.stalls == 0 );
+		VENSURE( sliced.count == single.count );
+		VENSURE( sliced.calls >= single.count / b3vMinInt( capacities[c], budgets[c] ) );
+		VENSURE( memcmp( s_sliced, s_reference, (size_t)single.count * sizeof( b3vTriangle ) ) == 0 );
+	}
+
+	b3vTriangleCursor cursor;
+	memset( &cursor, 0, sizeof( cursor ) );
+	int32_t total = 0;
+	int32_t calls = 0;
+	while ( cursor.done == false && calls < INTEGRATION_MAX_CALLS )
+	{
+		cursor.workBudget = setup + 2;
+		cursor.workSpent = 0;
+		int32_t n =
+			b3vBridge_ProvideTriangles( box, &cursor, s_sliced + total, INTEGRATION_MAX_TRIANGLES - total, bridge );
+		VENSURE( n >= 0 && n <= cursor.workSpent - 1 && cursor.workSpent <= cursor.workBudget );
+		total += n;
+		calls += 1;
+	}
+	VENSURE( cursor.done && total == single.count );
+
+	b3vBridge_Destroy( bridge );
+	b3DestroyWorld( world );
+	b3DestroyHull( cylinder );
+	VENSURE( b3vGetByteCount() == 0 );
+	return 0;
+}
+
 static int BridgeResumeTest( void )
 {
 	VENSURE( BridgeResumeSlicingTest() == 0 );
@@ -1595,6 +1935,7 @@ static int BridgeResumeTest( void )
 	VENSURE( BridgeResumeCompoundEditTest() == 0 );
 	VENSURE( BridgeResumeDestroyTest() == 0 );
 	VENSURE( BridgeResumeBudgetTest() == 0 );
+	VENSURE( BridgeResumeCylinderTest() == 0 );
 	return 0;
 }
 

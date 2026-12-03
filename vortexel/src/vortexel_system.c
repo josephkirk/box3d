@@ -4,8 +4,6 @@
 #include "box3d_vortexel/vortexel.h"
 #include "vortexel_internal.h"
 
-#include "box3d/id.h"
-
 #include <math.h>
 #include <string.h>
 
@@ -171,6 +169,14 @@ b3vSystem* b3vSystem_Create( const b3vSystemDef* def )
 		return NULL;
 	}
 
+	if ( !( def->colliderGatherRadius >= 0.0f ) || !( def->windBodyRadius >= 0.0f ) ||
+		 isfinite( def->colliderGatherRadius ) == false || isfinite( def->windBodyRadius ) == false ||
+		 isfinite( def->anchor.x ) == false || isfinite( def->anchor.y ) == false ||
+		 isfinite( def->anchor.z ) == false )
+	{
+		return NULL;
+	}
+
 	b3vMemoryBudget budget = b3vComputeSystemMemory( def );
 	if ( IsWithinLimits( &budget, &def->limits ) == false )
 	{
@@ -179,11 +185,6 @@ b3vSystem* b3vSystem_Create( const b3vSystemDef* def )
 
 	if ( HasWorld( def ) &&
 		 (int64_t)def->geometry.maxGatherWorkPerFrame < (int64_t)def->bridge.shapeScratchCapacity + 64 )
-	{
-		return NULL;
-	}
-
-	if ( !( def->colliderGatherRadius >= 0.0f ) || !( def->windBodyRadius >= 0.0f ) )
 	{
 		return NULL;
 	}
