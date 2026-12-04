@@ -26,6 +26,7 @@ void b3vEmitterRegistry_Inject( const b3vEmitterRegistry* registry, float* const
 								float couplingStep );
 void b3vEmitterRegistry_FillView( const b3vEmitterRegistry* registry, b3vTurbulenceBufferView* view );
 int32_t b3vEmitterRegistry_GetActiveCount( const b3vEmitterRegistry* registry );
+int32_t b3vEmitterRegistry_GetAnalyticOnlyCount( const b3vEmitterRegistry* registry );
 
 #define B3V_MIN_CELL_COUNT 4
 #define B3V_MAX_CELL_COUNT 256
@@ -69,8 +70,11 @@ struct b3vTurbulence
 	// Absolute cell coordinate of cell (0, 0, 0).
 	int32_t origin[3];
 	int32_t occlusionPerCell;
+	float invCellSize;
 	float time;
 	int64_t byteCount;
+	b3Vec3 indoorMin;
+	b3Vec3 indoorMax;
 	bool allocated;
 	bool enabled;
 	bool hasOrigin;
@@ -85,6 +89,14 @@ typedef struct PassContext
 	int32_t color;
 	int32_t shift[3];
 	float timeStep;
+	float factor;
+	float invCellSize;
+	float invMaskWindSpeed;
+	const b3vDynamicCollider* colliders;
+	int32_t colliderCount;
+	bool hasWindColliders;
+	b3Vec3 windColliderMin;
+	b3Vec3 windColliderMax;
 } PassContext;
 
 // Definition, memory and lifetime
@@ -302,6 +314,7 @@ b3vTurbulence* b3vTurbulence_Create( const b3vTurbulenceDef* def )
 	t->def = *def;
 	t->byteCount = b3vComputeTurbulenceMemory( def );
 	t->occlusionPerCell = def->geometry != NULL ? OcclusionPerCell( def ) : 0;
+	t->invCellSize = 1.0f / def->cellSize;
 	t->cells[0] = def->cellCountX;
 	t->cells[1] = def->cellCountY;
 	t->cells[2] = def->cellCountZ;
@@ -455,8 +468,8 @@ static b3Vec3 GridToLocal( const b3vTurbulence* t, b3Vec3 g )
 
 static b3Vec3 LocalToGrid( const b3vTurbulence* t, b3Vec3 p )
 {
-	float h = t->def.cellSize;
-	b3Vec3 g = { p.x / h - (float)t->origin[0], p.y / h - (float)t->origin[1], p.z / h - (float)t->origin[2] };
+	float invH = t->invCellSize;
+	b3Vec3 g = { p.x * invH - (float)t->origin[0], p.y * invH - (float)t->origin[1], p.z * invH - (float)t->origin[2] };
 	return g;
 }
 
@@ -502,7 +515,8 @@ static bool VisitIndoorVolume( int32_t item, void* context )
 
 static float IndoorWeight( const b3vTurbulence* t, b3Vec3 p )
 {
-	if ( t->indoorCount == 0 )
+	if ( t->indoorCount == 0 || p.x < t->indoorMin.x || p.x > t->indoorMax.x || p.y < t->indoorMin.y ||
+		 p.y > t->indoorMax.y || p.z < t->indoorMin.z || p.z > t->indoorMax.z )
 	{
 		return 0.0f;
 	}
@@ -522,6 +536,8 @@ void b3vTurbulence_SetIndoorVolumes( b3vTurbulence* turbulence, const b3vIndoorV
 	b3vTurbulence* t = turbulence;
 	count = volumes != NULL ? b3vClampInt( count, 0, t->def.indoorVolumeCapacity ) : 0;
 
+	b3Vec3 iMin = { FLT_MAX, FLT_MAX, FLT_MAX };
+	b3Vec3 iMax = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
 	for ( int32_t i = 0; i < count; ++i )
 	{
 		b3vIndoorVolume* volume = t->indoorVolumes + i;
@@ -544,9 +560,13 @@ void b3vTurbulence_SetIndoorVolumes( b3vTurbulence* turbulence, const b3vIndoorV
 
 		t->indoorBounds[i].lowerBound = b3Sub( volume->center, extents );
 		t->indoorBounds[i].upperBound = b3Add( volume->center, extents );
+		iMin = b3Min( iMin, t->indoorBounds[i].lowerBound );
+		iMax = b3Max( iMax, t->indoorBounds[i].upperBound );
 	}
 
 	t->indoorCount = count;
+	t->indoorMin = iMin;
+	t->indoorMax = iMax;
 	b3vSpatialHash_BuildBoxes( &t->indoorHash, t->indoorBounds, NULL, count );
 }
 
@@ -608,12 +628,26 @@ static void RunCellPass( b3vTurbulence* t, b3vTaskFcn* task, PassContext* contex
 	b3vRunParallelFor( &t->def.taskSystem, task, t->cellCount, B3V_CELL_MIN_RANGE, context );
 }
 
+static void RunCellRowPass( b3vTurbulence* t, b3vTaskFcn* task, PassContext* context )
+{
+	b3vRunParallelFor( &t->def.taskSystem, task, t->cells[1] * t->cells[2], 16, context );
+}
+
 static void RunFacePass( b3vTurbulence* t, b3vTaskFcn* task, PassContext* context )
 {
 	for ( int32_t a = 0; a < 3; ++a )
 	{
 		context->axis = a;
 		b3vRunParallelFor( &t->def.taskSystem, task, t->faceCounts[a], B3V_FACE_MIN_RANGE, context );
+	}
+}
+
+static void RunFaceRowPass( b3vTurbulence* t, b3vTaskFcn* task, PassContext* context )
+{
+	for ( int32_t a = 0; a < 3; ++a )
+	{
+		context->axis = a;
+		b3vRunParallelFor( &t->def.taskSystem, task, t->faceDims[a][1] * t->faceDims[a][2], 16, context );
 	}
 }
 
@@ -786,158 +820,171 @@ static void Recenter( b3vTurbulence* t, b3Pos focus )
 
 // Masks, solids and injection
 
-static bool BlocksCell( const b3vGeometry* geometry, const int32_t base[3], int32_t k, int32_t count, float threshold )
-{
-	float required = threshold * (float)( k * k );
-	if ( count == 0 || (float)count < required )
-	{
-		return false;
-	}
-
-	for ( int32_t axis = 0; axis < 3; ++axis )
-	{
-		int32_t size[3] = { 1, 1, 1 };
-		size[axis] = k;
-		int32_t columns = 0;
-		for ( int32_t column = 0; column < k * k; ++column )
-		{
-			int32_t start[3] = { base[0], base[1], base[2] };
-			start[( axis + 1 ) % 3] += column % k;
-			start[( axis + 2 ) % 3] += column / k;
-			columns +=
-				b3vGeometry_CountOccludedPoints( geometry, start[0], start[1], start[2], size[0], size[1], size[2] ) > 0 ? 1 : 0;
-			if ( (float)columns >= required )
-			{
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-static void MaskCell( b3vTurbulence* t, int32_t cell )
-{
-	const b3vGeometry* geometry = t->def.geometry;
-	int32_t index[3];
-	CellCoords( t, cell, index );
-	b3Vec3 center = CellCenter( t, index );
-
-	float occupied = 0.0f;
-	bool solid = false;
-	uint32_t flags = 0u;
-	b3Vec3 solidVelocity = b3Vec3_zero;
-
-	if ( geometry != NULL )
-	{
-		int32_t k = t->occlusionPerCell;
-		const int32_t base[3] = { ( t->origin[0] + index[0] ) * k, ( t->origin[1] + index[1] ) * k,
-								  ( t->origin[2] + index[2] ) * k };
-		int32_t count = b3vGeometry_CountOccludedPoints( geometry, base[0], base[1], base[2], k, k, k );
-		occupied = (float)count / (float)( k * k * k );
-		solid = BlocksCell( geometry, base, k, count, t->def.solidThreshold );
-
-		int32_t candidates[B3V_CELL_COLLIDER_CANDIDATES];
-		int32_t total = b3vGeometry_QueryCollidersAtPoint( geometry, center, candidates, B3V_CELL_COLLIDER_CANDIDATES );
-		int32_t colliderCount = 0;
-		const b3vDynamicCollider* colliders = b3vGeometry_GetColliders( geometry, &colliderCount );
-
-		// The buffer holds only the lowest indices. When it overflows, every collider is scanned in the same order.
-		bool overflow = total > B3V_CELL_COLLIDER_CANDIDATES;
-		int32_t scanCount = overflow ? colliderCount : total;
-
-		for ( int32_t i = 0; i < scanCount; ++i )
-		{
-			const b3vDynamicCollider* collider = colliders + ( overflow ? i : candidates[i] );
-			if ( ( collider->flags & B3V_COLLIDER_OCCLUDES_WIND ) == 0u )
-			{
-				continue;
-			}
-
-			b3Vec3 normal;
-			if ( b3vColliderSignedDistance( collider, center, &normal ) <= 0.0f )
-			{
-				solid = true;
-				flags |= B3V_CELL_COLLIDER;
-				solidVelocity = b3vColliderPointVelocity( collider, center );
-				break;
-			}
-		}
-	}
-
-	float indoor = IndoorWeight( t, center );
-	if ( solid )
-	{
-		flags |= B3V_CELL_SOLID;
-	}
-	if ( indoor >= 0.5f )
-	{
-		flags |= B3V_CELL_INDOOR;
-	}
-	for ( int32_t i = 0; i < 3; ++i )
-	{
-		if ( index[i] == 0 || index[i] == t->cells[i] - 1 )
-		{
-			flags |= B3V_CELL_BOUNDARY;
-		}
-	}
-
-	// Dual mask: terrain occupancy and the pressure left by the previous solve.
-	float terrainMask = ComplexityMask( t, center );
-	float windSpeed = b3vMaxFloat( b3Length( t->def.globalWind ), t->def.minMaskWindSpeed );
-	float pressure = fabsf( t->pressure[cell] ) / ( t->def.cellSize * windSpeed );
-	float pressureMask = 1.0f - b3vSmoothstep( t->def.pressureMaskLow, t->def.pressureMaskHigh, pressure );
-
-	t->occlusion[cell] = (uint8_t)( b3vSaturate( occupied ) * 255.0f + 0.5f );
-	t->cellFlags[cell] = (uint8_t)flags;
-	t->solidVelocity[cell] = solidVelocity;
-	t->injectionWeight[cell] = solid ? 0.0f : terrainMask * pressureMask * ( 1.0f - indoor );
-}
-
-static void MaskTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void MaskTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
-	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	for ( int32_t c = startIndex; c < endIndex; ++c )
+	const PassContext* context = (const PassContext*)taskContext;
+	b3vTurbulence* t = context->turbulence;
+	const b3vGeometry* geometry = t->def.geometry;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t nz = t->cells[2];
+	int32_t k = t->occlusionPerCell;
+	float h = t->def.cellSize;
+	float invSubVol = k > 0 ? 1.0f / (float)( k * k * k ) : 0.0f;
+	float threshold = t->def.solidThreshold;
+	float invScale = context->invMaskWindSpeed;
+	float lowMask = t->def.pressureMaskLow;
+	float highMask = t->def.pressureMaskHigh;
+	int32_t ox = t->origin[0];
+	int32_t oy = t->origin[1];
+	int32_t oz = t->origin[2];
+
+	bool hasWindColliders = context->hasWindColliders && geometry != NULL;
+	b3Vec3 colMin = context->windColliderMin;
+	b3Vec3 colMax = context->windColliderMax;
+	int32_t colliderCount = context->colliderCount;
+	const b3vDynamicCollider* colliders = context->colliders;
+
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		MaskCell( t, c );
+		int32_t y = r % ny;
+		int32_t z = r / ny;
+		int32_t c = r * nx;
+		uint8_t yzBoundary = ( y == 0 || y == ny - 1 || z == 0 || z == nz - 1 ) ? B3V_CELL_BOUNDARY : 0u;
+		float py = ( (float)( oy + y ) + 0.5f ) * h;
+		float pz = ( (float)( oz + z ) + 0.5f ) * h;
+		int32_t ky = ( oy + y ) * k;
+		int32_t kz = ( oz + z ) * k;
+		bool rowInCollider = hasWindColliders && py >= colMin.y && py <= colMax.y && pz >= colMin.z && pz <= colMax.z;
+
+		for ( int32_t x = 0; x < nx; ++x, ++c )
+		{
+			b3Vec3 center = { ( (float)( ox + x ) + 0.5f ) * h, py, pz };
+			float occupied = 0.0f;
+			bool solid = false;
+			uint8_t flags = yzBoundary;
+			if ( x == 0 || x == nx - 1 )
+			{
+				flags |= B3V_CELL_BOUNDARY;
+			}
+			b3Vec3 solidVelocity = b3Vec3_zero;
+
+			if ( geometry != NULL )
+			{
+				int32_t count = b3vGeometry_TestCellOcclusion( geometry, ( ox + x ) * k, ky, kz, k, threshold, &solid );
+				occupied = (float)count * invSubVol;
+
+				if ( rowInCollider && center.x >= colMin.x && center.x <= colMax.x )
+				{
+					int32_t candidates[B3V_CELL_COLLIDER_CANDIDATES];
+					int32_t total =
+						b3vGeometry_QueryCollidersAtPoint( geometry, center, candidates, B3V_CELL_COLLIDER_CANDIDATES );
+					bool overflow = total > B3V_CELL_COLLIDER_CANDIDATES;
+					int32_t scanCount = overflow ? colliderCount : total;
+
+					for ( int32_t i = 0; i < scanCount; ++i )
+					{
+						const b3vDynamicCollider* collider = colliders + ( overflow ? i : candidates[i] );
+						if ( ( collider->flags & B3V_COLLIDER_OCCLUDES_WIND ) == 0u )
+						{
+							continue;
+						}
+
+						b3Vec3 normal;
+						if ( b3vColliderSignedDistance( collider, center, &normal ) <= 0.0f )
+						{
+							solid = true;
+							flags |= B3V_CELL_COLLIDER;
+							solidVelocity = b3vColliderPointVelocity( collider, center );
+							break;
+						}
+					}
+				}
+			}
+
+			float indoor = IndoorWeight( t, center );
+			if ( solid )
+			{
+				flags |= B3V_CELL_SOLID;
+			}
+			if ( indoor >= 0.5f )
+			{
+				flags |= B3V_CELL_INDOOR;
+			}
+
+			t->occlusion[c] = (uint8_t)( b3vSaturate( occupied ) * 255.0f + 0.5f );
+			t->cellFlags[c] = flags;
+			t->solidVelocity[c] = solidVelocity;
+			if ( solid )
+			{
+				t->injectionWeight[c] = 0.0f;
+			}
+			else
+			{
+				float terrainMask = ComplexityMask( t, center );
+				float pressure = fabsf( t->pressure[c] ) * invScale;
+				float pressureMask = 1.0f - b3vSmoothstep( lowMask, highMask, pressure );
+				t->injectionWeight[c] = terrainMask * pressureMask * ( 1.0f - indoor );
+			}
+		}
 	}
 }
 
-static void GlobalWindTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void GlobalWindTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
 	float target = Component( t->def.globalWind, axis );
+	float rateDt = t->def.injectionRate * context->timeStep;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t sz = nx * ny;
+	int32_t dimX = t->faceDims[axis][0];
+	int32_t dimY = t->faceDims[axis][1];
+	int32_t stride = axis == 0 ? 1 : ( axis == 1 ? nx : sz );
+	float* faces = t->faces[axis];
+	const uint8_t* flags = t->cellFlags;
+	const float* weights = t->injectionWeight;
 
-	for ( int32_t f = startIndex; f < endIndex; ++f )
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		FaceCoords( t, axis, f, index );
-		int32_t lo, hi;
-		FaceCells( t, axis, index, &lo, &hi );
-		if ( IsSolidCell( t, lo ) || IsSolidCell( t, hi ) )
-		{
-			continue;
-		}
+		int32_t y = r % dimY;
+		int32_t z = r / dimY;
+		int32_t f = r * dimX;
+		int32_t c = nx * ( y + ny * z );
+		int32_t axisCoord = axis == 0 ? 0 : ( axis == 1 ? y : z );
 
-		float weight;
-		if ( lo < 0 )
+		for ( int32_t x = 0; x < dimX; ++x, ++f, ++c )
 		{
-			weight = t->injectionWeight[hi];
-		}
-		else if ( hi < 0 )
-		{
-			weight = t->injectionWeight[lo];
-		}
-		else
-		{
-			weight = 0.5f * ( t->injectionWeight[lo] + t->injectionWeight[hi] );
-		}
+			int32_t coord = axis == 0 ? x : axisCoord;
+			int32_t lo = coord > 0 ? c - stride : -1;
+			int32_t hi = coord < t->cells[axis] ? c : -1;
+			if ( ( lo >= 0 && ( flags[lo] & B3V_CELL_SOLID ) != 0u ) ||
+				 ( hi >= 0 && ( flags[hi] & B3V_CELL_SOLID ) != 0u ) )
+			{
+				continue;
+			}
 
-		float alpha = b3vSaturate( t->def.injectionRate * context->timeStep * weight );
-		t->faces[axis][f] += alpha * ( target - t->faces[axis][f] );
+			float weight;
+			if ( lo < 0 )
+			{
+				weight = weights[hi];
+			}
+			else if ( hi < 0 )
+			{
+				weight = weights[lo];
+			}
+			else
+			{
+				weight = 0.5f * ( weights[lo] + weights[hi] );
+			}
+
+			float alpha = b3vSaturate( rateDt * weight );
+			faces[f] += alpha * ( target - faces[f] );
+		}
 	}
 }
 
@@ -965,29 +1012,28 @@ static float Trilinear( const float v[8], const float s[3] )
 // Trilinear sample on the face lattice of one axis at grid coordinates g. false outside the lattice.
 static bool SampleLattice( const b3vTurbulence* t, int32_t axis, b3Vec3 g, float* value )
 {
-	b3Vec3 offset = { axis == 0 ? 0.0f : 0.5f, axis == 1 ? 0.0f : 0.5f, axis == 2 ? 0.0f : 0.5f };
-	b3Vec3 c = b3Sub( g, offset );
+	float cx = g.x - ( axis == 0 ? 0.0f : 0.5f );
+	float cy = g.y - ( axis == 1 ? 0.0f : 0.5f );
+	float cz = g.z - ( axis == 2 ? 0.0f : 0.5f );
+	int32_t dimX = t->faceDims[axis][0];
+	int32_t dimY = t->faceDims[axis][1];
+	int32_t dimZ = t->faceDims[axis][2];
 
-	int32_t base[3];
-	float fraction[3];
-	for ( int32_t i = 0; i < 3; ++i )
+	if ( !( cx >= 0.0f && cx <= (float)( dimX - 1 ) ) || !( cy >= 0.0f && cy <= (float)( dimY - 1 ) ) ||
+		 !( cz >= 0.0f && cz <= (float)( dimZ - 1 ) ) )
 	{
-		float x = Component( c, i );
-		int32_t dim = t->faceDims[axis][i];
-		if ( !( x >= 0.0f && x <= (float)( dim - 1 ) ) )
-		{
-			return false;
-		}
-		base[i] = b3vMinInt( (int32_t)x, dim - 2 );
-		fraction[i] = x - (float)base[i];
+		return false;
 	}
 
-	float v[8];
-	for ( int32_t k = 0; k < 8; ++k )
-	{
-		int32_t index[3] = { base[0] + ( k & 1 ), base[1] + ( ( k >> 1 ) & 1 ), base[2] + ( ( k >> 2 ) & 1 ) };
-		v[k] = t->faces[axis][FaceIndex( t, axis, index )];
-	}
+	int32_t bx = b3vMinInt( (int32_t)cx, dimX - 2 );
+	int32_t by = b3vMinInt( (int32_t)cy, dimY - 2 );
+	int32_t bz = b3vMinInt( (int32_t)cz, dimZ - 2 );
+	float fraction[3] = { cx - (float)bx, cy - (float)by, cz - (float)bz };
+
+	int32_t sy = dimX;
+	int32_t sz = dimX * dimY;
+	const float* p = t->faces[axis] + ( bx + sy * by + sz * bz );
+	float v[8] = { p[0], p[1], p[sy], p[sy + 1], p[sz], p[sz + 1], p[sz + sy], p[sz + sy + 1] };
 
 	*value = Trilinear( v, fraction );
 	return true;
@@ -1029,31 +1075,78 @@ static b3Vec3 SampleMac( const b3vTurbulence* t, b3Vec3 g )
 	return v;
 }
 
-static void AdvectTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void AdvectTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
-	// Backtracing happens in cell units.
-	float scale = context->timeStep / t->def.cellSize;
+	float scale = context->timeStep * t->invCellSize;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t sz = nx * ny;
+	int32_t dimX = t->faceDims[axis][0];
+	int32_t dimY = t->faceDims[axis][1];
+	int32_t stride = axis == 0 ? 1 : ( axis == 1 ? nx : sz );
+	float offX = axis == 0 ? 0.0f : 0.5f;
+	float offY = axis == 1 ? 0.0f : 0.5f;
+	float offZ = axis == 2 ? 0.0f : 0.5f;
+	float* scratch = t->scratch[axis];
+	const float* faces = t->faces[axis];
+	const uint8_t* flags = t->cellFlags;
 
-	for ( int32_t f = startIndex; f < endIndex; ++f )
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		FaceCoords( t, axis, f, index );
-		int32_t lo, hi;
-		FaceCells( t, axis, index, &lo, &hi );
-		if ( IsSolidCell( t, lo ) || IsSolidCell( t, hi ) )
-		{
-			t->scratch[axis][f] = SolidFaceVelocity( t, axis, lo, hi );
-			continue;
-		}
+		int32_t y = r % dimY;
+		int32_t z = r / dimY;
+		int32_t f = r * dimX;
+		int32_t c = nx * ( y + ny * z );
+		int32_t axisCoord = axis == 0 ? 0 : ( axis == 1 ? y : z );
+		float gy = (float)y + offY;
+		float gz = (float)z + offZ;
 
-		b3Vec3 g = FaceGridPosition( axis, index );
-		b3Vec3 u0 = SampleMac( t, g );
-		b3Vec3 um = SampleMac( t, b3MulSub( g, 0.5f * scale, u0 ) );
-		t->scratch[axis][f] = SampleFaceComponent( t, axis, b3MulSub( g, scale, um ) );
+		for ( int32_t x = 0; x < dimX; ++x, ++f, ++c )
+		{
+			int32_t coord = axis == 0 ? x : axisCoord;
+			int32_t lo = coord > 0 ? c - stride : -1;
+			int32_t hi = coord < t->cells[axis] ? c : -1;
+			if ( ( lo >= 0 && ( flags[lo] & B3V_CELL_SOLID ) != 0u ) ||
+				 ( hi >= 0 && ( flags[hi] & B3V_CELL_SOLID ) != 0u ) )
+			{
+				scratch[f] = SolidFaceVelocity( t, axis, lo, hi );
+				continue;
+			}
+
+			b3Vec3 g = { (float)x + offX, gy, gz };
+			float val[3];
+			bool inside[3];
+			for ( int32_t a = 0; a < 3; ++a )
+			{
+				if ( a == axis )
+				{
+					val[a] = faces[f];
+					inside[a] = true;
+				}
+				else
+				{
+					inside[a] = SampleLattice( t, a, g, val + a );
+				}
+			}
+			if ( inside[0] == false || inside[1] == false || inside[2] == false )
+			{
+				b3Vec3 fallback = FallbackWind( t, GridToLocal( t, g ) );
+				for ( int32_t a = 0; a < 3; ++a )
+				{
+					if ( inside[a] == false )
+					{
+						val[a] = Component( fallback, a );
+					}
+				}
+			}
+			b3Vec3 u0 = { val[0], val[1], val[2] };
+			b3Vec3 um = SampleMac( t, b3MulSub( g, 0.5f * scale, u0 ) );
+			scratch[f] = SampleFaceComponent( t, axis, b3MulSub( g, scale, um ) );
+		}
 	}
 }
 
@@ -1072,113 +1165,166 @@ static int32_t NeighborCell( const b3vTurbulence* t, int32_t cell, const int32_t
 	return cell + direction * stride[axis];
 }
 
-static void CellVelocityTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void CellVelocityTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	for ( int32_t c = startIndex; c < endIndex; ++c )
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t fxDimX = t->faceDims[0][0];
+	int32_t fxDimY = t->faceDims[0][1];
+	int32_t fyDimX = t->faceDims[1][0];
+	int32_t fyDimY = t->faceDims[1][1];
+	int32_t fzDimX = t->faceDims[2][0];
+	int32_t fzDimY = t->faceDims[2][1];
+	const float* facesX = t->faces[0];
+	const float* facesY = t->faces[1];
+	const float* facesZ = t->faces[2];
+	const uint8_t* flags = t->cellFlags;
+
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		CellCoords( t, c, index );
-		t->velocity[c] = IsSolidCell( t, c ) ? t->solidVelocity[c] : FaceAverage( t, index );
-	}
-}
+		int32_t y = r % ny;
+		int32_t z = r / ny;
+		int32_t c = r * nx;
+		int32_t fx = fxDimX * ( y + fxDimY * z );
+		int32_t fy = fyDimX * ( y + fyDimY * z );
+		int32_t fz = fzDimX * ( y + fzDimY * z );
 
-static void CurlTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
-{
-	B3V_UNUSED( workerIndex );
-	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	float inverse = 0.5f / t->def.cellSize;
-
-	for ( int32_t c = startIndex; c < endIndex; ++c )
-	{
-		int32_t index[3];
-		CellCoords( t, c, index );
-
-		// difference[a] is the change of the velocity vector along axis a.
-		b3Vec3 difference[3];
-		for ( int32_t a = 0; a < 3; ++a )
+		for ( int32_t x = 0; x < nx; ++x, ++c, ++fx, ++fy, ++fz )
 		{
-			int32_t lower = NeighborCell( t, c, index, a, -1 );
-			int32_t upper = NeighborCell( t, c, index, a, 1 );
-			b3Vec3 low = t->velocity[lower >= 0 ? lower : c];
-			b3Vec3 high = t->velocity[upper >= 0 ? upper : c];
-			difference[a] = b3MulSV( inverse, b3Sub( high, low ) );
+			if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+			{
+				t->velocity[c] = t->solidVelocity[c];
+			}
+			else
+			{
+				b3Vec3 v = { 0.5f * ( facesX[fx] + facesX[fx + 1] ),
+							 0.5f * ( facesY[fy] + facesY[fy + fyDimX] ),
+							 0.5f * ( facesZ[fz] + facesZ[fz + fzDimX * fzDimY] ) };
+				t->velocity[c] = v;
+			}
 		}
-
-		b3Vec3 curl = { difference[1].z - difference[2].y, difference[2].x - difference[0].z,
-						difference[0].y - difference[1].x };
-		t->vorticity[c] = curl;
-		t->vorticityMagnitude[c] = b3Length( curl );
 	}
 }
 
-static void ConfinementForceTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void CurlTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	float inverse = 0.5f / t->def.cellSize;
+	float inverse = 0.5f * t->invCellSize;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t nz = t->cells[2];
+	int32_t sz = nx * ny;
+	const b3Vec3* velocity = t->velocity;
+
+	for ( int32_t r = startRow; r < endRow; ++r )
+	{
+		int32_t y = r % ny;
+		int32_t z = r / ny;
+		int32_t c = r * nx;
+		int32_t ym = y > 0 ? -nx : 0;
+		int32_t yp = y + 1 < ny ? nx : 0;
+		int32_t zm = z > 0 ? -sz : 0;
+		int32_t zp = z + 1 < nz ? sz : 0;
+
+		for ( int32_t x = 0; x < nx; ++x, ++c )
+		{
+			int32_t xm = x > 0 ? -1 : 0;
+			int32_t xp = x + 1 < nx ? 1 : 0;
+			b3Vec3 dx = b3MulSV( inverse, b3Sub( velocity[c + xp], velocity[c + xm] ) );
+			b3Vec3 dy = b3MulSV( inverse, b3Sub( velocity[c + yp], velocity[c + ym] ) );
+			b3Vec3 dz = b3MulSV( inverse, b3Sub( velocity[c + zp], velocity[c + zm] ) );
+			b3Vec3 curl = { dy.z - dz.y, dz.x - dx.z, dx.y - dy.x };
+			t->vorticity[c] = curl;
+			t->vorticityMagnitude[c] = b3Length( curl );
+		}
+	}
+}
+
+static void ConfinementForceTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
+{
+	B3V_UNUSED( workerIndex );
+	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
+	float inverse = 0.5f * t->invCellSize;
 	float scale = t->def.vorticityStrength * t->def.cellSize;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t nz = t->cells[2];
+	int32_t sz = nx * ny;
+	const uint8_t* flags = t->cellFlags;
+	const float* mag = t->vorticityMagnitude;
 
-	for ( int32_t c = startIndex; c < endIndex; ++c )
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		if ( IsSolidCell( t, c ) )
-		{
-			t->velocity[c] = b3Vec3_zero;
-			continue;
-		}
+		int32_t y = r % ny;
+		int32_t z = r / ny;
+		int32_t c = r * nx;
+		int32_t ym = y > 0 ? -nx : 0;
+		int32_t yp = y + 1 < ny ? nx : 0;
+		int32_t zm = z > 0 ? -sz : 0;
+		int32_t zp = z + 1 < nz ? sz : 0;
 
-		int32_t index[3];
-		CellCoords( t, c, index );
-		float gradient[3];
-		for ( int32_t a = 0; a < 3; ++a )
+		for ( int32_t x = 0; x < nx; ++x, ++c )
 		{
-			int32_t lower = NeighborCell( t, c, index, a, -1 );
-			int32_t upper = NeighborCell( t, c, index, a, 1 );
-			gradient[a] = inverse * ( t->vorticityMagnitude[upper >= 0 ? upper : c] -
-									  t->vorticityMagnitude[lower >= 0 ? lower : c] );
-		}
+			if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+			{
+				t->velocity[c] = b3Vec3_zero;
+				continue;
+			}
 
-		b3Vec3 eta = { gradient[0], gradient[1], gradient[2] };
-		b3Vec3 n = b3MulSV( 1.0f / ( b3Length( eta ) + 1.0e-6f ), eta );
-		t->velocity[c] = b3MulSV( scale, b3Cross( n, t->vorticity[c] ) );
+			int32_t xm = x > 0 ? -1 : 0;
+			int32_t xp = x + 1 < nx ? 1 : 0;
+			b3Vec3 eta = { inverse * ( mag[c + xp] - mag[c + xm] ),
+						   inverse * ( mag[c + yp] - mag[c + ym] ),
+						   inverse * ( mag[c + zp] - mag[c + zm] ) };
+			b3Vec3 n = b3MulSV( 1.0f / ( b3Length( eta ) + 1.0e-6f ), eta );
+			t->velocity[c] = b3MulSV( scale, b3Cross( n, t->vorticity[c] ) );
+		}
 	}
 }
 
-static void ApplyForceTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void ApplyForceTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
+	float halfDt = 0.5f * context->timeStep;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t sz = nx * ny;
+	int32_t dimX = t->faceDims[axis][0];
+	int32_t dimY = t->faceDims[axis][1];
+	int32_t stride = axis == 0 ? 1 : ( axis == 1 ? nx : sz );
+	float* faces = t->faces[axis];
+	const uint8_t* flags = t->cellFlags;
+	const b3Vec3* velocity = t->velocity;
 
-	for ( int32_t f = startIndex; f < endIndex; ++f )
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		FaceCoords( t, axis, f, index );
-		int32_t lo, hi;
-		FaceCells( t, axis, index, &lo, &hi );
-		if ( IsSolidCell( t, lo ) || IsSolidCell( t, hi ) )
+		int32_t y = r % dimY;
+		int32_t z = r / dimY;
+		int32_t f = r * dimX;
+		int32_t c = nx * ( y + ny * z );
+		int32_t axisCoord = axis == 0 ? 0 : ( axis == 1 ? y : z );
+
+		for ( int32_t x = 0; x < dimX; ++x, ++f, ++c )
 		{
-			continue;
+			int32_t coord = axis == 0 ? x : axisCoord;
+			int32_t lo = coord > 0 ? c - stride : -1;
+			int32_t hi = coord < t->cells[axis] ? c : -1;
+			if ( ( lo >= 0 && ( flags[lo] & B3V_CELL_SOLID ) != 0u ) ||
+				 ( hi >= 0 && ( flags[hi] & B3V_CELL_SOLID ) != 0u ) )
+			{
+				continue;
+			}
+
+			float low = Component( velocity[lo >= 0 ? lo : hi], axis );
+			float high = Component( velocity[hi >= 0 ? hi : lo], axis );
+			faces[f] += halfDt * ( low + high );
 		}
-
-		float low = Component( t->velocity[lo >= 0 ? lo : hi], axis );
-		float high = Component( t->velocity[hi >= 0 ? hi : lo], axis );
-		t->faces[axis][f] += context->timeStep * 0.5f * ( low + high );
-	}
-}
-
-static void DampingTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
-{
-	B3V_UNUSED( workerIndex );
-	PassContext* context = (PassContext*)taskContext;
-	b3vTurbulence* t = context->turbulence;
-	float factor = 1.0f / ( 1.0f + t->def.velocityDamping * context->timeStep );
-
-	for ( int32_t f = startIndex; f < endIndex; ++f )
-	{
-		t->faces[context->axis][f] *= factor;
 	}
 }
 
@@ -1189,28 +1335,54 @@ static b3AABB GridBounds( const b3vTurbulence* t )
 	return box;
 }
 
-static void BoundaryTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void DampAndBoundaryTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
+	float factor = context->factor;
 	b3AABB bounds = GridBounds( t );
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t sz = nx * ny;
+	int32_t dimX = t->faceDims[axis][0];
+	int32_t dimY = t->faceDims[axis][1];
+	int32_t stride = axis == 0 ? 1 : ( axis == 1 ? nx : sz );
+	float offX = axis == 0 ? 0.0f : 0.5f;
+	float offY = axis == 1 ? 0.0f : 0.5f;
+	float offZ = axis == 2 ? 0.0f : 0.5f;
+	float* faces = t->faces[axis];
+	const uint8_t* flags = t->cellFlags;
 
-	for ( int32_t f = startIndex; f < endIndex; ++f )
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		FaceCoords( t, axis, f, index );
-		int32_t lo, hi;
-		FaceCells( t, axis, index, &lo, &hi );
-		if ( IsSolidCell( t, lo ) || IsSolidCell( t, hi ) )
+		int32_t y = r % dimY;
+		int32_t z = r / dimY;
+		int32_t f = r * dimX;
+		int32_t c = nx * ( y + ny * z );
+		int32_t axisCoord = axis == 0 ? 0 : ( axis == 1 ? y : z );
+
+		for ( int32_t x = 0; x < dimX; ++x, ++f, ++c )
 		{
-			t->faces[axis][f] = SolidFaceVelocity( t, axis, lo, hi );
-		}
-		else if ( lo < 0 || hi < 0 )
-		{
-			b3Vec3 p = GridToLocal( t, FaceGridPosition( axis, index ) );
-			t->faces[axis][f] = Component( BoundaryWind( t, p, &bounds ), axis );
+			int32_t coord = axis == 0 ? x : axisCoord;
+			int32_t lo = coord > 0 ? c - stride : -1;
+			int32_t hi = coord < t->cells[axis] ? c : -1;
+			if ( ( lo >= 0 && ( flags[lo] & B3V_CELL_SOLID ) != 0u ) ||
+				 ( hi >= 0 && ( flags[hi] & B3V_CELL_SOLID ) != 0u ) )
+			{
+				faces[f] = SolidFaceVelocity( t, axis, lo, hi );
+			}
+			else if ( lo < 0 || hi < 0 )
+			{
+				b3Vec3 g = { (float)x + offX, (float)y + offY, (float)z + offZ };
+				b3Vec3 p = GridToLocal( t, g );
+				faces[f] = Component( BoundaryWind( t, p, &bounds ), axis );
+			}
+			else
+			{
+				faces[f] *= factor;
+			}
 		}
 	}
 }
@@ -1242,55 +1414,57 @@ static int32_t PressureStencil( const b3vTurbulence* t, int32_t cell, const int3
 	return count;
 }
 
-static bool IsEnclosedCell( const b3vTurbulence* t, int32_t cell, const int32_t index[3] )
+static bool IsEnclosedCellStrides( const uint8_t* flags, int32_t nx, int32_t ny, int32_t nz, int32_t sz, int32_t x,
+									int32_t y, int32_t z, int32_t c )
 {
-	for ( int32_t a = 0; a < 3; ++a )
-	{
-		for ( int32_t direction = -1; direction <= 1; direction += 2 )
-		{
-			int32_t n = NeighborCell( t, cell, index, a, direction );
-			if ( n < 0 || IsSolidCell( t, n ) == false )
-			{
-				return false;
-			}
-		}
-	}
-	return true;
-}
-
-static bool IsSolvableCell( const b3vTurbulence* t, int32_t cell )
-{
-	if ( IsSolidCell( t, cell ) )
+	if ( x == 0 || x + 1 >= nx || y == 0 || y + 1 >= ny || z == 0 || z + 1 >= nz )
 	{
 		return false;
 	}
-	int32_t index[3];
-	CellCoords( t, cell, index );
-	return IsEnclosedCell( t, cell, index ) == false;
+	return ( ( flags[c - 1] & flags[c + 1] & flags[c - nx] & flags[c + nx] & flags[c - sz] & flags[c + sz] ) &
+			 B3V_CELL_SOLID ) != 0u;
 }
 
-static void DivergenceTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void DivergenceTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	for ( int32_t c = startIndex; c < endIndex; ++c )
-	{
-		if ( IsSolidCell( t, c ) )
-		{
-			t->divergence[c] = 0.0f;
-			continue;
-		}
+	float invH = t->invCellSize;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t fxDimX = t->faceDims[0][0];
+	int32_t fxDimY = t->faceDims[0][1];
+	int32_t fyDimX = t->faceDims[1][0];
+	int32_t fyDimY = t->faceDims[1][1];
+	int32_t fzDimX = t->faceDims[2][0];
+	int32_t fzDimY = t->faceDims[2][1];
+	const float* facesX = t->faces[0];
+	const float* facesY = t->faces[1];
+	const float* facesZ = t->faces[2];
+	const uint8_t* flags = t->cellFlags;
 
-		int32_t index[3];
-		CellCoords( t, c, index );
-		float difference[3];
-		for ( int32_t a = 0; a < 3; ++a )
+	for ( int32_t r = startRow; r < endRow; ++r )
+	{
+		int32_t y = r % ny;
+		int32_t z = r / ny;
+		int32_t c = r * nx;
+		int32_t fx = fxDimX * ( y + fxDimY * z );
+		int32_t fy = fyDimX * ( y + fyDimY * z );
+		int32_t fz = fzDimX * ( y + fzDimY * z );
+
+		for ( int32_t x = 0; x < nx; ++x, ++c, ++fx, ++fy, ++fz )
 		{
-			int32_t upper[3] = { index[0], index[1], index[2] };
-			upper[a] += 1;
-			difference[a] = t->faces[a][FaceIndex( t, a, upper )] - t->faces[a][FaceIndex( t, a, index )];
+			if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+			{
+				t->divergence[c] = 0.0f;
+				continue;
+			}
+
+			float dx = facesX[fx + 1] - facesX[fx];
+			float dy = facesY[fy + fyDimX] - facesY[fy];
+			float dz = facesZ[fz + fzDimX * fzDimY] - facesZ[fz];
+			t->divergence[c] = ( dx + dy + dz ) * invH;
 		}
-		t->divergence[c] = ( difference[0] + difference[1] + difference[2] ) / t->def.cellSize;
 	}
 }
 
@@ -1299,103 +1473,283 @@ static float DivergenceRms( const b3vTurbulence* t )
 {
 	double sum = 0.0;
 	int32_t count = 0;
-	for ( int32_t c = 0; c < t->cellCount; ++c )
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t nz = t->cells[2];
+	int32_t sz = nx * ny;
+	const uint8_t* flags = t->cellFlags;
+	const float* divergence = t->divergence;
+	int32_t c = 0;
+
+	for ( int32_t z = 0; z < nz; ++z )
 	{
-		if ( IsSolvableCell( t, c ) )
+		for ( int32_t y = 0; y < ny; ++y )
 		{
-			double d = (double)t->divergence[c];
-			sum += d * d;
-			count += 1;
+			for ( int32_t x = 0; x < nx; ++x, ++c )
+			{
+				if ( ( flags[c] & B3V_CELL_SOLID ) == 0u &&
+					 IsEnclosedCellStrides( flags, nx, ny, nz, sz, x, y, z, c ) == false )
+				{
+					double d = (double)divergence[c];
+					sum += d * d;
+					count += 1;
+				}
+			}
 		}
 	}
 	return count > 0 ? (float)sqrt( sum / (double)count ) : 0.0f;
 }
 
-static void RelaxTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void RelaxTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
+	int32_t color = context->color;
 	float h2 = t->def.cellSize * t->def.cellSize;
+	float relax = t->def.pressureRelaxation;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t nz = t->cells[2];
+	int32_t sz = nx * ny;
+	const uint8_t* flags = t->cellFlags;
+	const float* div = t->divergence;
+	float* pressure = t->pressure;
+	const float inv6 = 1.0f / 6.0f;
 
-	for ( int32_t c = startIndex; c < endIndex; ++c )
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		CellCoords( t, c, index );
-		if ( ( ( index[0] + index[1] + index[2] ) & 1 ) != context->color )
-		{
-			continue;
-		}
+		int32_t y = r % ny;
+		int32_t z = r / ny;
+		int32_t rowBase = r * nx;
+		int32_t startX = ( ( y + z ) ^ color ) & 1;
 
-		if ( IsSolidCell( t, c ) )
+		if ( y > 0 && y < ny - 1 && z > 0 && z < nz - 1 )
 		{
-			t->pressure[c] = 0.0f;
-			continue;
-		}
+			int32_t x = startX;
+			if ( x == 0 )
+			{
+				int32_t c = rowBase;
+				if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+				{
+					pressure[c] = 0.0f;
+				}
+				else
+				{
+					int32_t index[3] = { 0, y, z };
+					float sum;
+					int32_t count = PressureStencil( t, c, index, &sum );
+					float target = ( sum - h2 * div[c] ) / (float)count;
+					pressure[c] += relax * ( target - pressure[c] );
+				}
+				x += 2;
+			}
 
-		float sum;
-		int32_t count = PressureStencil( t, c, index, &sum );
-		if ( count == 0 )
+			int32_t innerLimit = nx - 1;
+			for ( ; x < innerLimit; x += 2 )
+			{
+				int32_t c = rowBase + x;
+				if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+				{
+					pressure[c] = 0.0f;
+					continue;
+				}
+
+				uint8_t nFlags = flags[c - 1] | flags[c + 1] | flags[c - nx] | flags[c + nx] | flags[c - sz] | flags[c + sz];
+				if ( ( nFlags & B3V_CELL_SOLID ) == 0u )
+				{
+					float sum = ( ( ( ( pressure[c - 1] + pressure[c + 1] ) + pressure[c - nx] ) + pressure[c + nx] ) +
+								  pressure[c - sz] ) +
+								pressure[c + sz];
+					float target = ( sum - h2 * div[c] ) * inv6;
+					pressure[c] += relax * ( target - pressure[c] );
+				}
+				else
+				{
+					float sum = 0.0f;
+					int32_t count = 0;
+					if ( ( flags[c - 1] & B3V_CELL_SOLID ) == 0u )
+					{
+						sum += pressure[c - 1];
+						count += 1;
+					}
+					if ( ( flags[c + 1] & B3V_CELL_SOLID ) == 0u )
+					{
+						sum += pressure[c + 1];
+						count += 1;
+					}
+					if ( ( flags[c - nx] & B3V_CELL_SOLID ) == 0u )
+					{
+						sum += pressure[c - nx];
+						count += 1;
+					}
+					if ( ( flags[c + nx] & B3V_CELL_SOLID ) == 0u )
+					{
+						sum += pressure[c + nx];
+						count += 1;
+					}
+					if ( ( flags[c - sz] & B3V_CELL_SOLID ) == 0u )
+					{
+						sum += pressure[c - sz];
+						count += 1;
+					}
+					if ( ( flags[c + sz] & B3V_CELL_SOLID ) == 0u )
+					{
+						sum += pressure[c + sz];
+						count += 1;
+					}
+					if ( count == 0 )
+					{
+						pressure[c] = 0.0f;
+					}
+					else
+					{
+						float target = ( sum - h2 * div[c] ) / (float)count;
+						pressure[c] += relax * ( target - pressure[c] );
+					}
+				}
+			}
+
+			for ( ; x < nx; x += 2 )
+			{
+				int32_t c = rowBase + x;
+				if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+				{
+					pressure[c] = 0.0f;
+					continue;
+				}
+				int32_t index[3] = { x, y, z };
+				float sum;
+				int32_t count = PressureStencil( t, c, index, &sum );
+				if ( count == 0 )
+				{
+					pressure[c] = 0.0f;
+					continue;
+				}
+				float target = ( sum - h2 * div[c] ) / (float)count;
+				pressure[c] += relax * ( target - pressure[c] );
+			}
+		}
+		else
 		{
-			t->pressure[c] = 0.0f;
-			continue;
+			for ( int32_t x = startX; x < nx; x += 2 )
+			{
+				int32_t c = rowBase + x;
+				if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+				{
+					pressure[c] = 0.0f;
+					continue;
+				}
+				int32_t index[3] = { x, y, z };
+				float sum;
+				int32_t count = PressureStencil( t, c, index, &sum );
+				if ( count == 0 )
+				{
+					pressure[c] = 0.0f;
+					continue;
+				}
+				float target = ( sum - h2 * div[c] ) / (float)count;
+				pressure[c] += relax * ( target - pressure[c] );
+			}
 		}
-
-		float target = ( sum - h2 * t->divergence[c] ) / (float)count;
-		t->pressure[c] += t->def.pressureRelaxation * ( target - t->pressure[c] );
 	}
 }
 
-static void GradientTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void GradientTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
+	float invH = t->invCellSize;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t sz = nx * ny;
+	int32_t dimX = t->faceDims[axis][0];
+	int32_t dimY = t->faceDims[axis][1];
+	int32_t stride = axis == 0 ? 1 : ( axis == 1 ? nx : sz );
+	float* faces = t->faces[axis];
+	const uint8_t* flags = t->cellFlags;
+	const float* pressure = t->pressure;
 
-	for ( int32_t f = startIndex; f < endIndex; ++f )
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		FaceCoords( t, axis, f, index );
-		int32_t lo, hi;
-		FaceCells( t, axis, index, &lo, &hi );
-		if ( IsSolidCell( t, lo ) || IsSolidCell( t, hi ) )
-		{
-			continue;
-		}
+		int32_t y = r % dimY;
+		int32_t z = r / dimY;
+		int32_t f = r * dimX;
+		int32_t c = nx * ( y + ny * z );
+		int32_t axisCoord = axis == 0 ? 0 : ( axis == 1 ? y : z );
 
-		float low = lo >= 0 ? t->pressure[lo] : 0.0f;
-		float high = hi >= 0 ? t->pressure[hi] : 0.0f;
-		t->faces[axis][f] -= ( high - low ) / t->def.cellSize;
+		for ( int32_t x = 0; x < dimX; ++x, ++f, ++c )
+		{
+			int32_t coord = axis == 0 ? x : axisCoord;
+			int32_t lo = coord > 0 ? c - stride : -1;
+			int32_t hi = coord < t->cells[axis] ? c : -1;
+			if ( ( lo >= 0 && ( flags[lo] & B3V_CELL_SOLID ) != 0u ) ||
+				 ( hi >= 0 && ( flags[hi] & B3V_CELL_SOLID ) != 0u ) )
+			{
+				continue;
+			}
+
+			float low = lo >= 0 ? pressure[lo] : 0.0f;
+			float high = hi >= 0 ? pressure[hi] : 0.0f;
+			faces[f] -= ( high - low ) * invH;
+		}
 	}
 }
 
-static void OutputTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+static void OutputTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	for ( int32_t c = startIndex; c < endIndex; ++c )
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t nz = t->cells[2];
+	int32_t sz = nx * ny;
+	int32_t fxDimX = t->faceDims[0][0];
+	int32_t fxDimY = t->faceDims[0][1];
+	int32_t fyDimX = t->faceDims[1][0];
+	int32_t fyDimY = t->faceDims[1][1];
+	int32_t fzDimX = t->faceDims[2][0];
+	int32_t fzDimY = t->faceDims[2][1];
+	const float* facesX = t->faces[0];
+	const float* facesY = t->faces[1];
+	const float* facesZ = t->faces[2];
+	const uint8_t* flags = t->cellFlags;
+
+	for ( int32_t r = startRow; r < endRow; ++r )
 	{
-		int32_t index[3];
-		CellCoords( t, c, index );
-		if ( IsSolidCell( t, c ) )
+		int32_t y = r % ny;
+		int32_t z = r / ny;
+		int32_t c = r * nx;
+		int32_t fx = fxDimX * ( y + fxDimY * z );
+		int32_t fy = fyDimX * ( y + fyDimY * z );
+		int32_t fz = fzDimX * ( y + fzDimY * z );
+
+		for ( int32_t x = 0; x < nx; ++x, ++c, ++fx, ++fy, ++fz )
 		{
-			t->velocity[c] = t->solidVelocity[c];
-		}
-		else if ( IsEnclosedCell( t, c, index ) )
-		{
-			t->velocity[c] = b3Vec3_zero;
-		}
-		else
-		{
-			t->velocity[c] = FaceAverage( t, index );
+			if ( ( flags[c] & B3V_CELL_SOLID ) != 0u )
+			{
+				t->velocity[c] = t->solidVelocity[c];
+			}
+			else if ( IsEnclosedCellStrides( flags, nx, ny, nz, sz, x, y, z, c ) )
+			{
+				t->velocity[c] = b3Vec3_zero;
+			}
+			else
+			{
+				b3Vec3 v = { 0.5f * ( facesX[fx] + facesX[fx + 1] ),
+							 0.5f * ( facesY[fy] + facesY[fy + fyDimX] ),
+							 0.5f * ( facesZ[fz] + facesZ[fz + fzDimX * fzDimY] ) };
+				t->velocity[c] = v;
+			}
 		}
 	}
 }
 
 static void Project( b3vTurbulence* t, PassContext* context )
 {
-	RunCellPass( t, DivergenceTask, context );
+	RunCellRowPass( t, DivergenceTask, context );
 	t->stats.divergenceInitial = DivergenceRms( t );
 
 	for ( int32_t iteration = 0; iteration < t->def.pressureIterations; ++iteration )
@@ -1403,14 +1757,14 @@ static void Project( b3vTurbulence* t, PassContext* context )
 		for ( int32_t color = 0; color < 2; ++color )
 		{
 			context->color = color;
-			RunCellPass( t, RelaxTask, context );
+			RunCellRowPass( t, RelaxTask, context );
 		}
 	}
 
-	RunFacePass( t, GradientTask, context );
-	RunCellPass( t, DivergenceTask, context );
+	RunFaceRowPass( t, GradientTask, context );
+	RunCellRowPass( t, DivergenceTask, context );
 	t->stats.divergenceResidual = DivergenceRms( t );
-	RunCellPass( t, OutputTask, context );
+	RunCellRowPass( t, OutputTask, context );
 }
 
 // Step
@@ -1421,15 +1775,30 @@ static void UpdateGridStats( b3vTurbulence* t )
 	int32_t indoorCells = 0;
 	float maxSpeed = 0.0f;
 	double weightSum = 0.0;
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t nz = t->cells[2];
+	int32_t sz = nx * ny;
+	const uint8_t* flags = t->cellFlags;
+	const float* weights = t->injectionWeight;
+	const b3Vec3* velocity = t->velocity;
+	int32_t c = 0;
 
-	for ( int32_t c = 0; c < t->cellCount; ++c )
+	for ( int32_t z = 0; z < nz; ++z )
 	{
-		solidCells += ( t->cellFlags[c] & B3V_CELL_SOLID ) != 0u ? 1 : 0;
-		indoorCells += ( t->cellFlags[c] & B3V_CELL_INDOOR ) != 0u ? 1 : 0;
-		weightSum += (double)t->injectionWeight[c];
-		if ( IsSolvableCell( t, c ) )
+		for ( int32_t y = 0; y < ny; ++y )
 		{
-			maxSpeed = b3vMaxFloat( maxSpeed, b3Length( t->velocity[c] ) );
+			for ( int32_t x = 0; x < nx; ++x, ++c )
+			{
+				uint8_t f = flags[c];
+				solidCells += ( f & B3V_CELL_SOLID ) != 0u ? 1 : 0;
+				indoorCells += ( f & B3V_CELL_INDOOR ) != 0u ? 1 : 0;
+				weightSum += (double)weights[c];
+				if ( ( f & B3V_CELL_SOLID ) == 0u && IsEnclosedCellStrides( flags, nx, ny, nz, sz, x, y, z, c ) == false )
+				{
+					maxSpeed = b3vMaxFloat( maxSpeed, b3Length( velocity[c] ) );
+				}
+			}
 		}
 	}
 
@@ -1447,25 +1816,54 @@ static void Simulate( b3vTurbulence* t, b3Pos focus, float timeStep )
 	PassContext context = { 0 };
 	context.turbulence = t;
 	context.timeStep = timeStep;
+	context.factor = 1.0f / ( 1.0f + t->def.velocityDamping * timeStep );
+	context.invCellSize = t->invCellSize;
+	float windSpeed = b3vMaxFloat( b3Length( t->def.globalWind ), t->def.minMaskWindSpeed );
+	context.invMaskWindSpeed = 1.0f / ( t->def.cellSize * windSpeed );
 
-	RunCellPass( t, MaskTask, &context );
-	RunFacePass( t, GlobalWindTask, &context );
+	if ( t->def.geometry != NULL )
+	{
+		context.colliders = b3vGeometry_GetColliders( t->def.geometry, &context.colliderCount );
+		b3Vec3 cMin = { FLT_MAX, FLT_MAX, FLT_MAX };
+		b3Vec3 cMax = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		bool anyWind = false;
+		for ( int32_t i = 0; i < context.colliderCount; ++i )
+		{
+			const b3vDynamicCollider* col = context.colliders + i;
+			if ( ( col->flags & B3V_COLLIDER_OCCLUDES_WIND ) == 0u )
+			{
+				continue;
+			}
+			float reach = fabsf( col->halfExtents.x ) + fabsf( col->halfExtents.y ) + fabsf( col->halfExtents.z ) + 0.01f;
+			b3Vec3 ext = { reach, reach, reach };
+			b3Vec3 lo = b3Sub( col->center, ext );
+			b3Vec3 hi = b3Add( col->center, ext );
+			cMin = b3Min( cMin, lo );
+			cMax = b3Max( cMax, hi );
+			anyWind = true;
+		}
+		context.hasWindColliders = anyWind;
+		context.windColliderMin = cMin;
+		context.windColliderMax = cMax;
+	}
+
+	RunCellRowPass( t, MaskTask, &context );
+	RunFaceRowPass( t, GlobalWindTask, &context );
 	b3vEmitterRegistry_Inject( t->registry, t->faces, t->cellFlags, t->cells, t->origin, t->def.cellSize, t->time,
 							   t->def.emitterCoupling * timeStep );
 
-	RunFacePass( t, AdvectTask, &context );
+	RunFaceRowPass( t, AdvectTask, &context );
 	SwapFaces( t );
 
 	if ( t->def.vorticityStrength != 0.0f )
 	{
-		RunCellPass( t, CellVelocityTask, &context );
-		RunCellPass( t, CurlTask, &context );
-		RunCellPass( t, ConfinementForceTask, &context );
-		RunFacePass( t, ApplyForceTask, &context );
+		RunCellRowPass( t, CellVelocityTask, &context );
+		RunCellRowPass( t, CurlTask, &context );
+		RunCellRowPass( t, ConfinementForceTask, &context );
+		RunFaceRowPass( t, ApplyForceTask, &context );
 	}
 
-	RunFacePass( t, DampingTask, &context );
-	RunFacePass( t, BoundaryTask, &context );
+	RunFaceRowPass( t, DampAndBoundaryTask, &context );
 	Project( t, &context );
 	UpdateGridStats( t );
 }
@@ -1645,15 +2043,18 @@ static b3Vec3 SampleFluidVelocity( const b3vTurbulence* t, b3Vec3 g, int32_t own
 		fraction[i] = x - (float)base[i];
 	}
 
-	int32_t corners[8];
-	bool allFluid = true;
+	int32_t sy = t->cells[0];
+	int32_t sz = sy * t->cells[1];
+	int32_t c0 = base[0] + sy * ( base[1] + t->cells[1] * base[2] );
+	int32_t corners[8] = { c0, c0 + 1, c0 + sy, c0 + sy + 1, c0 + sz, c0 + sz + 1, c0 + sz + sy, c0 + sz + sy + 1 };
+	uint8_t solidAny = 0u;
+	const uint8_t* flags = t->cellFlags;
 	for ( int32_t k = 0; k < 8; ++k )
 	{
-		corners[k] = CellIndex( t, base[0] + ( k & 1 ), base[1] + ( ( k >> 1 ) & 1 ), base[2] + ( ( k >> 2 ) & 1 ) );
-		allFluid = allFluid && IsSolidCell( t, corners[k] ) == false;
+		solidAny |= flags[corners[k]];
 	}
 
-	if ( allFluid )
+	if ( ( solidAny & B3V_CELL_SOLID ) == 0u )
 	{
 		float v[3][8];
 		for ( int32_t k = 0; k < 8; ++k )
@@ -1672,7 +2073,7 @@ static b3Vec3 SampleFluidVelocity( const b3vTurbulence* t, b3Vec3 g, int32_t own
 	float weightSum = 0.0f;
 	for ( int32_t k = 0; k < 8; ++k )
 	{
-		if ( IsSolidCell( t, corners[k] ) )
+		if ( ( flags[corners[k]] & B3V_CELL_SOLID ) != 0u )
 		{
 			continue;
 		}
@@ -1767,17 +2168,15 @@ static b3Vec3 SampleCellVelocity( const b3vTurbulence* t, b3Vec3 g )
 b3Vec3 b3vTurbulence_SampleWind( const b3vTurbulence* turbulence, b3Vec3 localPosition )
 {
 	const b3vTurbulence* t = turbulence;
-	b3Vec3 fallback = FallbackWind( t, localPosition );
 	if ( HasGridData( t ) == false )
 	{
-		return fallback;
+		return FallbackWind( t, localPosition );
 	}
 
-	// Section 10.13: a position outside the grid takes the fallback wind and never reads the grid.
 	b3Vec3 g = LocalToGrid( t, localPosition );
 	if ( IsInsideGrid( t, g ) == false )
 	{
-		return fallback;
+		return FallbackWind( t, localPosition );
 	}
 
 	float depth = FLT_MAX;
@@ -1789,14 +2188,30 @@ b3Vec3 b3vTurbulence_SampleWind( const b3vTurbulence* turbulence, b3Vec3 localPo
 
 	if ( !( depth > 0.0f ) )
 	{
-		return fallback;
+		return FallbackWind( t, localPosition );
 	}
 
-	float weight = b3vSmoothstep( 0.0f, (float)t->def.blendCells, depth );
-	float calm = 1.0f;
-	b3Vec3 analytic = b3vEmitterRegistry_Evaluate( t->registry, localPosition, t->time, 1.0f, B3V_EMITTER_ANALYTIC_ONLY, NULL,
-												   IsOccludedPosition( t, localPosition ), &calm );
-	b3Vec3 simulated = b3MulAdd( analytic, calm, SampleCellVelocity( t, g ) );
+	b3Vec3 simulated;
+	if ( b3vEmitterRegistry_GetAnalyticOnlyCount( t->registry ) == 0 )
+	{
+		simulated = SampleCellVelocity( t, g );
+	}
+	else
+	{
+		float calm = 1.0f;
+		b3Vec3 analytic = b3vEmitterRegistry_Evaluate( t->registry, localPosition, t->time, 1.0f, B3V_EMITTER_ANALYTIC_ONLY, NULL,
+													   IsOccludedPosition( t, localPosition ), &calm );
+		simulated = b3MulAdd( analytic, calm, SampleCellVelocity( t, g ) );
+	}
+
+	float blendCells = (float)t->def.blendCells;
+	if ( depth >= blendCells )
+	{
+		return simulated;
+	}
+
+	b3Vec3 fallback = FallbackWind( t, localPosition );
+	float weight = b3vSmoothstep( 0.0f, blendCells, depth );
 	return b3Add( fallback, b3MulSV( weight, b3Sub( simulated, fallback ) ) );
 }
 

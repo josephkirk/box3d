@@ -1283,7 +1283,8 @@ bool b3vGeometry_SampleSdfCell( const b3vGeometry* geometry, b3Vec3 localPositio
 		return false;
 	}
 
-	const float g[3] = { localPosition.x / h, localPosition.y / h, localPosition.z / h };
+	float invH = 1.0f / h;
+	const float g[3] = { localPosition.x * invH, localPosition.y * invH, localPosition.z * invH };
 	int32_t base[3];
 	float fraction[3];
 	for ( int32_t axis = 0; axis < 3; ++axis )
@@ -1314,10 +1315,16 @@ bool b3vGeometry_SampleSdfCell( const b3vGeometry* geometry, b3Vec3 localPositio
 	if ( source != NULL )
 	{
 		cell->allocated = true;
-		for ( int32_t k = 0; k < 8; ++k )
-		{
-			codes[k] = source[b3vBlockSampleIndex( local[0] + ( k & 1 ), local[1] + ( ( k >> 1 ) & 1 ), local[2] + ( k >> 2 ) )];
-		}
+		const uint8_t* cornerPtr = source + b3vBlockSampleIndex( local[0], local[1], local[2] );
+		const int32_t strideZ = B3V_BLOCK_SIZE * B3V_BLOCK_SIZE;
+		codes[0] = cornerPtr[0];
+		codes[1] = cornerPtr[1];
+		codes[2] = cornerPtr[B3V_BLOCK_SIZE];
+		codes[3] = cornerPtr[B3V_BLOCK_SIZE + 1];
+		codes[4] = cornerPtr[strideZ];
+		codes[5] = cornerPtr[strideZ + 1];
+		codes[6] = cornerPtr[strideZ + B3V_BLOCK_SIZE];
+		codes[7] = cornerPtr[strideZ + B3V_BLOCK_SIZE + 1];
 	}
 	else if ( local[0] == 6 || local[1] == 6 || local[2] == 6 )
 	{
@@ -1398,11 +1405,11 @@ bool b3vGeometry_IsOccludedAt( const b3vGeometry* geometry, b3Vec3 localPosition
 		return false;
 	}
 
-	float subH = b3vGeometry_GetOcclusionVoxelSize( geometry );
+	float invSubH = (float)B3V_OCCLUSION_SUBDIV / geometry->grid.voxelSize;
 	int32_t x, y, z;
-	bool valid = GridCoordinate( localPosition.x / subH, &x );
-	valid = GridCoordinate( localPosition.y / subH, &y ) && valid;
-	valid = GridCoordinate( localPosition.z / subH, &z ) && valid;
+	bool valid = GridCoordinate( localPosition.x * invSubH, &x );
+	valid = GridCoordinate( localPosition.y * invSubH, &y ) && valid;
+	valid = GridCoordinate( localPosition.z * invSubH, &z ) && valid;
 	return valid && b3vGeometry_IsOccluded( geometry, x, y, z );
 }
 
@@ -1473,6 +1480,126 @@ int32_t b3vGeometry_CountOccludedPoints( const b3vGeometry* geometry, int32_t vo
 	return occluded;
 }
 
+int32_t b3vGeometry_TestCellOcclusion( const b3vGeometry* geometry, int32_t baseX, int32_t baseY, int32_t baseZ,
+									   int32_t k, float solidThreshold, bool* outBlocked )
+{
+	if ( outBlocked != NULL )
+	{
+		*outBlocked = false;
+	}
+	if ( geometry == NULL || k <= 0 )
+	{
+		return 0;
+	}
+
+	float required = solidThreshold * (float)( k * k );
+	if ( k > 16 )
+	{
+		int32_t count = b3vGeometry_CountOccludedPoints( geometry, baseX, baseY, baseZ, k, k, k );
+		if ( outBlocked != NULL && count > 0 && (float)count >= required )
+		{
+			for ( int32_t axis = 0; axis < 3; ++axis )
+			{
+				int32_t size[3] = { 1, 1, 1 };
+				size[axis] = k;
+				int32_t columns = 0;
+				for ( int32_t column = 0; column < k * k; ++column )
+				{
+					int32_t start[3] = { baseX, baseY, baseZ };
+					start[( axis + 1 ) % 3] += column % k;
+					start[( axis + 2 ) % 3] += column / k;
+					columns += b3vGeometry_CountOccludedPoints( geometry, start[0], start[1], start[2], size[0], size[1],
+																size[2] ) > 0
+								   ? 1
+								   : 0;
+					if ( (float)columns >= required )
+					{
+						*outBlocked = true;
+						return count;
+					}
+				}
+			}
+		}
+		return count;
+	}
+
+	uint16_t projXY[16] = { 0 };
+	uint16_t projXZ[16] = { 0 };
+	uint16_t projYZ[16] = { 0 };
+
+	const int32_t first[3] = { baseX, baseY, baseZ };
+	int32_t lower[3], upper[3];
+	for ( int32_t axis = 0; axis < 3; ++axis )
+	{
+		lower[axis] = b3vFloorDiv( first[axis], B3V_BLOCK_OCCLUSION_INTERIOR );
+		upper[axis] = b3vFloorDiv( first[axis] + ( k - 1 ), B3V_BLOCK_OCCLUSION_INTERIOR );
+	}
+
+	int32_t count = 0;
+	for ( int32_t bz = lower[2]; bz <= upper[2]; ++bz )
+	{
+		LocalSpan zSpan = ClipToBlock( baseZ, k, bz );
+		int32_t lzBase = (int32_t)( (int64_t)bz * B3V_BLOCK_OCCLUSION_INTERIOR + zSpan.lower - baseZ );
+		for ( int32_t by = lower[1]; by <= upper[1]; ++by )
+		{
+			LocalSpan ySpan = ClipToBlock( baseY, k, by );
+			int32_t lyBase = (int32_t)( (int64_t)by * B3V_BLOCK_OCCLUSION_INTERIOR + ySpan.lower - baseY );
+			for ( int32_t bx = lower[0]; bx <= upper[0]; ++bx )
+			{
+				const uint64_t* words = FindOcclusionWords( geometry, bx, by, bz );
+				if ( words == NULL )
+				{
+					continue;
+				}
+				LocalSpan xSpan = ClipToBlock( baseX, k, bx );
+				int32_t lxBase = (int32_t)( (int64_t)bx * B3V_BLOCK_OCCLUSION_INTERIOR + xSpan.lower - baseX );
+				uint64_t mask = ( (uint64_t)1 << ( xSpan.upper - xSpan.lower ) ) - 1u;
+
+				for ( int32_t oz = zSpan.lower; oz < zSpan.upper; ++oz )
+				{
+					int32_t lz = lzBase + ( oz - zSpan.lower );
+					for ( int32_t oy = ySpan.lower; oy < ySpan.upper; ++oy )
+					{
+						uint64_t slice = ( (uint64_t)b3vBlockOcclusionRow( words, oy, oz ) >> xSpan.lower ) & mask;
+						if ( slice == 0u )
+						{
+							continue;
+						}
+						count += b3vPopCount64( slice );
+						if ( outBlocked != NULL )
+						{
+							int32_t ly = lyBase + ( oy - ySpan.lower );
+							uint16_t shifted = (uint16_t)( slice << lxBase );
+							projXY[ly] |= shifted;
+							projXZ[lz] |= shifted;
+							projYZ[lz] |= (uint16_t)( 1u << ly );
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if ( outBlocked != NULL && count > 0 && (float)count >= required )
+	{
+		int32_t cXY = 0;
+		int32_t cXZ = 0;
+		int32_t cYZ = 0;
+		for ( int32_t i = 0; i < k; ++i )
+		{
+			cXY += b3vPopCount64( projXY[i] );
+			cXZ += b3vPopCount64( projXZ[i] );
+			cYZ += b3vPopCount64( projYZ[i] );
+		}
+		if ( (float)cXY >= required || (float)cXZ >= required || (float)cYZ >= required )
+		{
+			*outBlocked = true;
+		}
+	}
+
+	return count;
+}
+
 int32_t b3vGeometry_GetBlockOccupancy( const b3vGeometry* geometry, int32_t blockX, int32_t blockY, int32_t blockZ )
 {
 	if ( geometry == NULL )
@@ -1490,8 +1617,9 @@ float b3vGeometry_GetTerrainComplexity( const b3vGeometry* geometry, b3Vec3 loca
 		return 0.0f;
 	}
 
-	float h = geometry->grid.voxelSize;
-	const float g[3] = { localPosition.x / h, localPosition.y / h, localPosition.z / h };
+	const b3vBlockGrid* grid = &geometry->grid;
+	float invH = 1.0f / grid->voxelSize;
+	const float g[3] = { localPosition.x * invH, localPosition.y * invH, localPosition.z * invH };
 	int32_t block[3];
 	for ( int32_t axis = 0; axis < 3; ++axis )
 	{
@@ -1503,14 +1631,37 @@ float b3vGeometry_GetTerrainComplexity( const b3vGeometry* geometry, b3Vec3 loca
 		block[axis] = b3vFloorDiv( v, B3V_BLOCK_INTERIOR );
 	}
 
-	int32_t sum = 0;
-	for ( int32_t z = -1; z <= 1; ++z )
+	int32_t minB[3], maxB[3];
+	for ( int32_t axis = 0; axis < 3; ++axis )
 	{
-		for ( int32_t y = -1; y <= 1; ++y )
+		int32_t wMin = grid->windowMin[axis];
+		int32_t wMax = wMin + grid->blockCount[axis] - 1;
+		int32_t lo = block[axis] - 1;
+		int32_t hi = block[axis] + 1;
+		minB[axis] = lo > wMin ? lo : wMin;
+		maxB[axis] = hi < wMax ? hi : wMax;
+		if ( minB[axis] > maxB[axis] )
 		{
-			for ( int32_t x = -1; x <= 1; ++x )
+			return 0.0f;
+		}
+	}
+
+	int32_t countX = grid->blockCount[0];
+	int32_t countY = grid->blockCount[1];
+	int32_t countZ = grid->blockCount[2];
+	int32_t sum = 0;
+	for ( int32_t bz = minB[2]; bz <= maxB[2]; ++bz )
+	{
+		int32_t sz = b3vFloorMod( bz, countZ );
+		int32_t zOffset = sz * countY;
+		for ( int32_t by = minB[1]; by <= maxB[1]; ++by )
+		{
+			int32_t sy = b3vFloorMod( by, countY );
+			int32_t rowOffset = ( sy + zOffset ) * countX;
+			for ( int32_t bx = minB[0]; bx <= maxB[0]; ++bx )
 			{
-				sum += b3vGeometry_GetBlockOccupancy( geometry, block[0] + x, block[1] + y, block[2] + z );
+				int32_t sx = b3vFloorMod( bx, countX );
+				sum += (int32_t)grid->occupancy[sx + rowOffset];
 			}
 		}
 	}

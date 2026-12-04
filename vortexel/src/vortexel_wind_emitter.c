@@ -26,6 +26,7 @@ void b3vEmitterRegistry_Inject( const b3vEmitterRegistry* registry, float* const
 								float couplingStep );
 void b3vEmitterRegistry_FillView( const b3vEmitterRegistry* registry, b3vTurbulenceBufferView* view );
 int32_t b3vEmitterRegistry_GetActiveCount( const b3vEmitterRegistry* registry );
+int32_t b3vEmitterRegistry_GetAnalyticOnlyCount( const b3vEmitterRegistry* registry );
 
 struct b3vEmitterRegistry
 {
@@ -40,6 +41,7 @@ struct b3vEmitterRegistry
 	int32_t capacity;
 	int32_t freeCount;
 	int32_t activeCount;
+	int32_t analyticOnlyCount;
 	float hashRangeScale;
 	uint32_t noiseSeed;
 	bool dirty;
@@ -169,16 +171,9 @@ float b3vWindEmitterWeight( const b3vWindEmitter* emitter, b3Vec3 localPosition,
 	return LocalWeight( emitter, q, rangeScale );
 }
 
-b3Vec3 b3vEvaluateWindEmitter( const b3vWindEmitter* emitter, b3Vec3 localPosition, float time, float rangeScale,
-							   uint32_t noiseSeed )
+static b3Vec3 EvaluateEmitterWithWeight( const b3vWindEmitter* emitter, b3Vec3 localPosition, b3Vec3 q, float weight,
+										 float time, uint32_t noiseSeed )
 {
-	b3Vec3 q = b3InvRotateVector( emitter->rotation, b3Sub( localPosition, emitter->position ) );
-	float weight = LocalWeight( emitter, q, rangeScale );
-	if ( !( weight > 0.0f ) )
-	{
-		return b3Vec3_zero;
-	}
-
 	b3vWindShape shape = b3vEmitterShape( emitter );
 	b3Vec3 axis = b3RotateVector( emitter->rotation, b3Vec3_axisY );
 	b3Vec3 flat = { q.x, 0.0f, q.z };
@@ -212,6 +207,18 @@ b3Vec3 b3vEvaluateWindEmitter( const b3vWindEmitter* emitter, b3Vec3 localPositi
 	}
 
 	return b3MulSV( emitter->intensity * weight, v );
+}
+
+b3Vec3 b3vEvaluateWindEmitter( const b3vWindEmitter* emitter, b3Vec3 localPosition, float time, float rangeScale,
+							   uint32_t noiseSeed )
+{
+	b3Vec3 q = b3InvRotateVector( emitter->rotation, b3Sub( localPosition, emitter->position ) );
+	float weight = LocalWeight( emitter, q, rangeScale );
+	if ( !( weight > 0.0f ) )
+	{
+		return b3Vec3_zero;
+	}
+	return EvaluateEmitterWithWeight( emitter, localPosition, q, weight, time, noiseSeed );
 }
 
 b3AABB b3vWindEmitterBounds( const b3vWindEmitter* emitter, float rangeScale )
@@ -390,6 +397,10 @@ b3vWindEmitterId b3vEmitterRegistry_Add( b3vEmitterRegistry* registry, const b3v
 	registry->remaining[slot] = lifetime > 0.0f ? lifetime : -1.0f;
 	registry->bounds[slot] = b3vWindEmitterBounds( emitter, registry->hashRangeScale );
 	registry->activeCount += 1;
+	if ( ( b3vEmitterFlags( emitter ) & B3V_EMITTER_ANALYTIC_ONLY ) != 0u )
+	{
+		registry->analyticOnlyCount += 1;
+	}
 	registry->dirty = true;
 
 	b3vWindEmitterId id = { slot + 1, registry->generations[slot], 0 };
@@ -398,6 +409,11 @@ b3vWindEmitterId b3vEmitterRegistry_Add( b3vEmitterRegistry* registry, const b3v
 
 static void FreeSlot( b3vEmitterRegistry* registry, int32_t slot )
 {
+	if ( ( b3vEmitterFlags( registry->emitters + slot ) & ( B3V_EMITTER_ACTIVE | B3V_EMITTER_ANALYTIC_ONLY ) ) ==
+		 ( B3V_EMITTER_ACTIVE | B3V_EMITTER_ANALYTIC_ONLY ) )
+	{
+		registry->analyticOnlyCount -= 1;
+	}
 	registry->emitters[slot].packedBits = 0u;
 	registry->remaining[slot] = -1.0f;
 	registry->bounds[slot] = EmptyBounds();
@@ -428,6 +444,10 @@ void b3vEmitterRegistry_Replace( b3vEmitterRegistry* registry, b3vWindEmitterId 
 	{
 		return;
 	}
+
+	bool wasAnalytic = ( b3vEmitterFlags( registry->emitters + slot ) & B3V_EMITTER_ANALYTIC_ONLY ) != 0u;
+	bool isAnalytic = ( b3vEmitterFlags( emitter ) & B3V_EMITTER_ANALYTIC_ONLY ) != 0u;
+	registry->analyticOnlyCount += ( isAnalytic ? 1 : 0 ) - ( wasAnalytic ? 1 : 0 );
 
 	b3AABB bounds = b3vWindEmitterBounds( emitter, registry->hashRangeScale );
 	if ( memcmp( &bounds, registry->bounds + slot, sizeof( bounds ) ) != 0 )
@@ -468,6 +488,11 @@ b3Vec3 b3vEmitterRegistry_Evaluate( const b3vEmitterRegistry* registry, b3Vec3 l
 									uint32_t requiredFlags, const b3AABB* presentBounds, bool occluded, float* calm )
 {
 	b3Vec3 sum = b3Vec3_zero;
+	if ( registry->activeCount == 0 ||
+		 ( ( requiredFlags & B3V_EMITTER_ANALYTIC_ONLY ) != 0u && registry->analyticOnlyCount == 0 ) )
+	{
+		return sum;
+	}
 	const b3vSpatialHash* hash = &registry->hash;
 	int32_t bucket = b3vSpatialHash_BucketOf( hash, localPosition );
 	if ( bucket < 0 )
@@ -587,7 +612,8 @@ static void InjectAxis( const b3vWindEmitter* emitter, uint32_t seed, b3AABB bou
 				b3Vec3 position = { ( (float)( originCell[0] + index[0] ) + offset[0] ) * cellSize,
 									( (float)( originCell[1] + index[1] ) + offset[1] ) * cellSize,
 									( (float)( originCell[2] + index[2] ) + offset[2] ) * cellSize };
-				float weight = b3vWindEmitterWeight( emitter, position, 1.0f );
+				b3Vec3 q = b3InvRotateVector( emitter->rotation, b3Sub( position, emitter->position ) );
+				float weight = LocalWeight( emitter, q, 1.0f );
 				if ( !( weight > 0.0f ) )
 				{
 					continue;
@@ -600,7 +626,7 @@ static void InjectAxis( const b3vWindEmitter* emitter, uint32_t seed, b3AABB bou
 				}
 				else
 				{
-					b3Vec3 velocity = b3vEvaluateWindEmitter( emitter, position, time, 1.0f, seed );
+					b3Vec3 velocity = EvaluateEmitterWithWeight( emitter, position, q, weight, time, seed );
 					faces[face] += b3vSaturate( couplingStep * weight ) * ( Component( velocity, axis ) - faces[face] );
 				}
 			}
@@ -645,4 +671,9 @@ void b3vEmitterRegistry_FillView( const b3vEmitterRegistry* registry, b3vTurbule
 int32_t b3vEmitterRegistry_GetActiveCount( const b3vEmitterRegistry* registry )
 {
 	return registry->activeCount;
+}
+
+int32_t b3vEmitterRegistry_GetAnalyticOnlyCount( const b3vEmitterRegistry* registry )
+{
+	return registry->analyticOnlyCount;
 }

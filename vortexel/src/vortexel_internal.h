@@ -187,3 +187,7 @@ uint32_t b3vChecksum( const void* data, int32_t byteCount );
 
 struct b3vBridge;
 int32_t b3vBridge_GetMaxMeshBvhTop( const struct b3vBridge* bridge );
+
+struct b3vGeometry;
+int32_t b3vGeometry_TestCellOcclusion( const struct b3vGeometry* geometry, int32_t baseX, int32_t baseY, int32_t baseZ,
+									   int32_t k, float solidThreshold, bool* outBlocked );

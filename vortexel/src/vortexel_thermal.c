@@ -79,6 +79,8 @@ typedef struct ThermalStepContext
 	/// Added to a thermal anchor-space position to reach turbulence anchor space.
 	b3Vec3 windOffset;
 	float timeStep;
+	bool anyBurning;
+	uint8_t workerHasBurning[B3V_MAX_WORKERS];
 } ThermalStepContext;
 
 // Definitions
@@ -609,28 +611,36 @@ static void Relax( b3vThermalNode* node, float coolingRate, float timeStep )
 }
 
 // Idle and heating nodes. Neighbors are seen only through prevState, windAtNode and their positions.
-static uint8_t AccumulateHeat( b3vThermal* thermal, int32_t i, float timeStep )
+static uint8_t AccumulateHeat( b3vThermal* thermal, int32_t i, float timeStep, bool anyBurning )
 {
 	const b3vThermalDef* def = &thermal->def;
 	b3vThermalNode* node = thermal->nodes + i;
 	float input = thermal->sourceInput[i];
 	b3Vec3 direction = b3Vec3_zero;
 
-	for ( int32_t k = thermal->linkStart[i]; k < thermal->linkStart[i + 1]; ++k )
+	if ( anyBurning == false && input <= 0.0f && node->state == (uint8_t)b3v_thermalIdle && node->heatAccum == 0.0f )
 	{
-		int32_t j = thermal->linkTargets[k];
-		if ( thermal->prevState[j] != (uint8_t)b3v_thermalBurning )
-		{
-			continue;
-		}
+		return 0u;
+	}
 
-		b3Vec3 d = b3Normalize( b3Sub( node->position, thermal->nodes[j].position ) );
-		float windFactor = b3vClampFloat( 1.0f + def->windSpreadScale * b3Dot( thermal->windAtNode[j], d ),
-										  def->minWindFactor, def->maxWindFactor );
-		float slopeFactor = 1.0f + def->upSlopeBoost * b3vMaxFloat( 0.0f, b3Dot( d, def->upAxis ) );
-		float contribution = def->spreadRate * windFactor * slopeFactor;
-		input += contribution;
-		direction = b3MulAdd( direction, contribution, d );
+	if ( anyBurning )
+	{
+		for ( int32_t k = thermal->linkStart[i]; k < thermal->linkStart[i + 1]; ++k )
+		{
+			int32_t j = thermal->linkTargets[k];
+			if ( thermal->prevState[j] != (uint8_t)b3v_thermalBurning )
+			{
+				continue;
+			}
+
+			b3Vec3 d = b3Normalize( b3Sub( node->position, thermal->nodes[j].position ) );
+			float windFactor = b3vClampFloat( 1.0f + def->windSpreadScale * b3Dot( thermal->windAtNode[j], d ),
+											  def->minWindFactor, def->maxWindFactor );
+			float slopeFactor = 1.0f + def->upSlopeBoost * b3vMaxFloat( 0.0f, b3Dot( d, def->upAxis ) );
+			float contribution = def->spreadRate * windFactor * slopeFactor;
+			input += contribution;
+			direction = b3MulAdd( direction, contribution, d );
+		}
 	}
 
 	if ( input > 0.0f )
@@ -693,7 +703,7 @@ static uint8_t AdvanceBurn( b3vThermal* thermal, int32_t i, float timeStep )
 	return 0u;
 }
 
-static void UpdateNode( b3vThermal* thermal, int32_t i, float timeStep )
+static void UpdateNode( b3vThermal* thermal, int32_t i, float timeStep, bool anyBurning )
 {
 	b3vThermalNode* node = thermal->nodes + i;
 	uint32_t pending = thermal->transition[i];
@@ -725,7 +735,7 @@ static void UpdateNode( b3vThermal* thermal, int32_t i, float timeStep )
 		}
 		else if ( unburned )
 		{
-			event = AccumulateHeat( thermal, i, timeStep );
+			event = AccumulateHeat( thermal, i, timeStep, anyBurning );
 		}
 		else if ( burning )
 		{
@@ -740,21 +750,30 @@ static void UpdateNode( b3vThermal* thermal, int32_t i, float timeStep )
 
 static void SnapshotTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
 {
-	B3V_UNUSED( workerIndex );
-	const ThermalStepContext* context = (const ThermalStepContext*)taskContext;
+	ThermalStepContext* context = (ThermalStepContext*)taskContext;
 	b3vThermal* thermal = context->thermal;
+	uint8_t hasBurning = 0u;
 
 	for ( int32_t j = startIndex; j < endIndex; ++j )
 	{
 		uint8_t state = thermal->nodes[j].state;
 		b3Vec3 wind = b3Vec3_zero;
-		if ( state == (uint8_t)b3v_thermalBurning && thermal->def.turbulence != NULL )
+		if ( state == (uint8_t)b3v_thermalBurning )
 		{
-			wind = b3vTurbulence_SampleWind( thermal->def.turbulence,
-											 b3Add( thermal->nodes[j].position, context->windOffset ) );
+			hasBurning = 1u;
+			if ( thermal->def.turbulence != NULL )
+			{
+				wind = b3vTurbulence_SampleWind( thermal->def.turbulence,
+												 b3Add( thermal->nodes[j].position, context->windOffset ) );
+			}
 		}
 		thermal->prevState[j] = state;
 		thermal->windAtNode[j] = wind;
+	}
+
+	if ( hasBurning != 0u && workerIndex >= 0 && workerIndex < B3V_MAX_WORKERS )
+	{
+		context->workerHasBurning[workerIndex] = 1u;
 	}
 }
 
@@ -765,7 +784,7 @@ static void UpdateTask( int32_t startIndex, int32_t endIndex, int32_t workerInde
 
 	for ( int32_t i = startIndex; i < endIndex; ++i )
 	{
-		UpdateNode( context->thermal, i, context->timeStep );
+		UpdateNode( context->thermal, i, context->timeStep, context->anyBurning );
 	}
 }
 
@@ -814,7 +833,7 @@ void b3vThermal_Step( b3vThermal* thermal, float timeStep )
 
 	ApplyHeatSources( thermal, timeStep );
 
-	ThermalStepContext context;
+	ThermalStepContext context = { 0 };
 	context.thermal = thermal;
 	context.windOffset = b3Vec3_zero;
 	context.timeStep = timeStep;
@@ -826,6 +845,14 @@ void b3vThermal_Step( b3vThermal* thermal, float timeStep )
 	// Two separate loops: every snapshot entry is written before any node is updated, so fire advances
 	// at most one link per step and results do not depend on task partitioning.
 	b3vRunParallelFor( &thermal->def.taskSystem, SnapshotTask, thermal->nodeCount, THERMAL_MIN_RANGE, &context );
+	for ( int32_t w = 0; w < B3V_MAX_WORKERS; ++w )
+	{
+		if ( context.workerHasBurning[w] != 0u )
+		{
+			context.anyBurning = true;
+			break;
+		}
+	}
 	b3vRunParallelFor( &thermal->def.taskSystem, UpdateTask, thermal->nodeCount, THERMAL_MIN_RANGE, &context );
 
 	CollectEvents( thermal );

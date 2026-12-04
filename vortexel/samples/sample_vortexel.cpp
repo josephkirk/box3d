@@ -4,10 +4,12 @@
 #include "box3d_vortexel/vortexel.h"
 #include "gfx/draw.h"
 #include "gfx/keycodes.h"
+#include "implot.h"
 #include "sample.h"
 
 #include "box3d/box3d.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <float.h>
@@ -18,6 +20,10 @@
 #include <stdio.h>
 #include <thread>
 #include <vector>
+
+#if defined( _MSC_VER ) && ( defined( _M_X64 ) || defined( _M_IX86 ) )
+#include <immintrin.h>
+#endif
 
 constexpr uint64_t kThinCategory = 0x0004u;
 constexpr uint64_t kDefaultCategory = 0x0001u;
@@ -315,6 +321,15 @@ static const char* ThermalStateName( uint8_t state )
 	}
 }
 
+static void CpuPause()
+{
+#if defined( _MSC_VER ) && ( defined( _M_X64 ) || defined( _M_IX86 ) )
+	_mm_pause();
+#else
+	std::this_thread::yield();
+#endif
+}
+
 class VortexelTaskPool
 {
 public:
@@ -368,22 +383,32 @@ public:
 			return;
 		}
 
+		m_task = task;
+		m_taskContext = taskContext;
+		m_itemCount = itemCount;
+		m_range = range;
+		m_next.store( 0, std::memory_order_relaxed );
+		m_active.store( m_workerCount - 1, std::memory_order_relaxed );
+		m_generation.fetch_add( 1, std::memory_order_seq_cst );
+		if ( m_sleeping.load( std::memory_order_seq_cst ) > 0 )
 		{
 			std::lock_guard<std::mutex> lock( m_mutex );
-			m_task = task;
-			m_taskContext = taskContext;
-			m_itemCount = itemCount;
-			m_range = range;
-			m_next.store( 0 );
-			m_active = m_workerCount - 1;
-			m_generation += 1;
+			m_wake.notify_all();
 		}
-		m_wake.notify_all();
 
 		Drain( 0 );
 
-		std::unique_lock<std::mutex> lock( m_mutex );
-		m_done.wait( lock, [this] { return m_active == 0; } );
+		for ( int spin = 0; m_active.load( std::memory_order_acquire ) > 0; ++spin )
+		{
+			if ( ( spin & 2047 ) == 2047 )
+			{
+				std::this_thread::yield();
+			}
+			else
+			{
+				CpuPause();
+			}
+		}
 	}
 
 	static void ParallelForFcn( b3vTaskFcn* task, int32_t itemCount, int32_t minRange, void* taskContext,
@@ -406,7 +431,7 @@ private:
 	{
 		for ( ;; )
 		{
-			int32_t start = m_next.fetch_add( m_range );
+			int32_t start = m_next.fetch_add( m_range, std::memory_order_relaxed );
 			if ( start >= m_itemCount )
 			{
 				return;
@@ -418,12 +443,12 @@ private:
 
 	void Shutdown()
 	{
+		m_quit.store( true, std::memory_order_seq_cst );
+		m_generation.fetch_add( 1, std::memory_order_seq_cst );
 		{
 			std::lock_guard<std::mutex> lock( m_mutex );
-			m_quit = true;
-			m_generation += 1;
+			m_wake.notify_all();
 		}
-		m_wake.notify_all();
 		for ( std::thread& thread : m_threads )
 		{
 			if ( thread.joinable() )
@@ -438,44 +463,57 @@ private:
 		uint64_t seen = 0;
 		for ( ;; )
 		{
+			uint64_t gen = m_generation.load( std::memory_order_acquire );
+			if ( gen == seen )
 			{
-				std::unique_lock<std::mutex> lock( m_mutex );
-				m_wake.wait( lock, [this, seen] { return m_generation != seen; } );
-				seen = m_generation;
-				if ( m_quit )
+				for ( int spin = 0; spin < 4000; ++spin )
 				{
-					return;
+					CpuPause();
+					gen = m_generation.load( std::memory_order_acquire );
+					if ( gen != seen || m_quit.load( std::memory_order_acquire ) )
+					{
+						break;
+					}
+				}
+				if ( gen == seen && m_quit.load( std::memory_order_acquire ) == false )
+				{
+					m_sleeping.fetch_add( 1, std::memory_order_seq_cst );
+					{
+						std::unique_lock<std::mutex> lock( m_mutex );
+						m_wake.wait( lock, [this, seen] {
+							return m_generation.load( std::memory_order_seq_cst ) != seen ||
+								   m_quit.load( std::memory_order_acquire );
+						} );
+					}
+					m_sleeping.fetch_sub( 1, std::memory_order_relaxed );
+					gen = m_generation.load( std::memory_order_acquire );
 				}
 			}
 
-			Drain( workerIndex );
+			if ( m_quit.load( std::memory_order_acquire ) )
+			{
+				return;
+			}
 
-			bool last = false;
-			{
-				std::lock_guard<std::mutex> lock( m_mutex );
-				m_active -= 1;
-				last = m_active == 0;
-			}
-			if ( last )
-			{
-				m_done.notify_one();
-			}
+			seen = gen;
+			Drain( workerIndex );
+			m_active.fetch_sub( 1, std::memory_order_release );
 		}
 	}
 
 	std::vector<std::thread> m_threads;
 	std::mutex m_mutex;
 	std::condition_variable m_wake;
-	std::condition_variable m_done;
 	std::atomic<int32_t> m_next{ 0 };
+	std::atomic<int32_t> m_active{ 0 };
+	std::atomic<int32_t> m_sleeping{ 0 };
+	std::atomic<uint64_t> m_generation{ 0 };
+	std::atomic<bool> m_quit{ false };
 	b3vTaskFcn* m_task = nullptr;
 	void* m_taskContext = nullptr;
 	int32_t m_itemCount = 0;
 	int32_t m_range = 1;
-	int m_active = 0;
 	int m_workerCount = 1;
-	uint64_t m_generation = 0;
-	bool m_quit = false;
 };
 
 constexpr int kClothCols = 10;
@@ -1055,7 +1093,78 @@ public:
 		m_heat[c] = h < 1.5f ? h : 1.5f;
 	}
 
-	void Step( float dt, const b3vTurbulence* turbulence, const b3vGeometry* geometry )
+	struct SmokeStepContext
+	{
+		SampleSmokeField* self;
+		const b3vTurbulence* turbulence;
+		const b3vGeometry* geometry;
+		float dt;
+		float densityDecay;
+		float heatDecay;
+		float invCellSize;
+		int loX;
+		int hiX;
+		int loY;
+		int hiY;
+		int loZ;
+		int workerActive[16];
+	};
+
+	static void StepSliceTask( int32_t startSlice, int32_t endSlice, int32_t workerIndex, void* taskContext )
+	{
+		SmokeStepContext* ctx = static_cast<SmokeStepContext*>( taskContext );
+		SampleSmokeField* self = ctx->self;
+		int active = 0;
+		float invCell = ctx->invCellSize;
+		float dt = ctx->dt;
+		float dDecay = ctx->densityDecay;
+		float hDecay = ctx->heatDecay;
+		b3Vec3 origin = self->m_origin;
+		float buoyancy = self->m_buoyancy;
+
+		for ( int s = startSlice; s < endSlice; ++s )
+		{
+			int k = ctx->loZ + s;
+			for ( int j = ctx->loY; j <= ctx->hiY; ++j )
+			{
+				for ( int i = ctx->loX; i <= ctx->hiX; ++i )
+				{
+					b3Vec3 center = self->CellCenter( i, j, k );
+					if ( ctx->geometry != nullptr && b3vGeometry_IsOccludedAt( ctx->geometry, center ) )
+					{
+						continue;
+					}
+
+					int c = Index( i, j, k );
+					b3Vec3 velocity = ctx->turbulence != nullptr ? b3vTurbulence_SampleWind( ctx->turbulence, center ) : b3Vec3_zero;
+					velocity.y += 0.35f + buoyancy * self->m_heat[c];
+					b3Vec3 back = b3MulSub( center, dt, velocity );
+					float gx = ( back.x - origin.x ) * invCell - 0.5f;
+					float gy = ( back.y - origin.y ) * invCell - 0.5f;
+					float gz = ( back.z - origin.z ) * invCell - 0.5f;
+					float d = self->SampleField( self->m_density, gx, gy, gz ) * dDecay;
+					if ( d < 1.0e-4f )
+					{
+						continue;
+					}
+
+					self->m_nextDensity[c] = d;
+					self->m_nextHeat[c] = self->SampleField( self->m_heat, gx, gy, gz ) * hDecay;
+					if ( d > 0.04f )
+					{
+						active += 1;
+					}
+				}
+			}
+		}
+
+		if ( workerIndex >= 0 && workerIndex < 16 )
+		{
+			ctx->workerActive[workerIndex] += active;
+		}
+	}
+
+	void Step( float dt, const b3vTurbulence* turbulence, const b3vGeometry* geometry, VortexelTaskPool* pool = nullptr )
 	{
 		if ( !isfinite( dt ) || dt <= 0.0f )
 		{
@@ -1089,7 +1198,8 @@ public:
 		m_activeCells = 0;
 		if ( hi[0] >= 0 )
 		{
-			int pad = 1 + (int)( 20.0f * dt / kSmokeCellSize );
+			float invCell = 1.0f / kSmokeCellSize;
+			int pad = 1 + (int)( 20.0f * dt * invCell );
 			int count[3] = { kSmokeNx, kSmokeNy, kSmokeNz };
 			for ( int axis = 0; axis < 3; ++axis )
 			{
@@ -1097,41 +1207,32 @@ public:
 				hi[axis] = hi[axis] + pad < count[axis] - 1 ? hi[axis] + pad : count[axis] - 1;
 			}
 
-			float densityDecay = expf( -0.22f * dt );
-			float heatDecay = expf( -2.2f * dt );
-			for ( int k = lo[2]; k <= hi[2]; ++k )
+			SmokeStepContext ctx = {};
+			ctx.self = this;
+			ctx.turbulence = turbulence;
+			ctx.geometry = geometry;
+			ctx.dt = dt;
+			ctx.densityDecay = expf( -0.22f * dt );
+			ctx.heatDecay = expf( -2.2f * dt );
+			ctx.invCellSize = invCell;
+			ctx.loX = lo[0];
+			ctx.hiX = hi[0];
+			ctx.loY = lo[1];
+			ctx.hiY = hi[1];
+			ctx.loZ = lo[2];
+
+			int sliceCount = hi[2] - lo[2] + 1;
+			if ( pool != nullptr && pool->WorkerCount() > 1 && sliceCount >= 4 )
 			{
-				for ( int j = lo[1]; j <= hi[1]; ++j )
-				{
-					for ( int i = lo[0]; i <= hi[0]; ++i )
-					{
-						b3Vec3 center = CellCenter( i, j, k );
-						if ( geometry != nullptr && b3vGeometry_IsOccludedAt( geometry, center ) )
-						{
-							continue;
-						}
-
-						int c = Index( i, j, k );
-						b3Vec3 velocity = turbulence != nullptr ? b3vTurbulence_SampleWind( turbulence, center ) : b3Vec3_zero;
-						velocity.y += 0.35f + m_buoyancy * m_heat[c];
-						b3Vec3 back = b3MulSub( center, dt, velocity );
-						float gx = ( back.x - m_origin.x ) / kSmokeCellSize - 0.5f;
-						float gy = ( back.y - m_origin.y ) / kSmokeCellSize - 0.5f;
-						float gz = ( back.z - m_origin.z ) / kSmokeCellSize - 0.5f;
-						float d = SampleField( m_density, gx, gy, gz ) * densityDecay;
-						if ( d < 1.0e-4f )
-						{
-							continue;
-						}
-
-						m_nextDensity[c] = d;
-						m_nextHeat[c] = SampleField( m_heat, gx, gy, gz ) * heatDecay;
-						if ( d > 0.04f )
-						{
-							m_activeCells += 1;
-						}
-					}
-				}
+				pool->ParallelFor( StepSliceTask, sliceCount, 1, &ctx );
+			}
+			else
+			{
+				StepSliceTask( 0, sliceCount, 0, &ctx );
+			}
+			for ( int w = 0; w < 16; ++w )
+			{
+				m_activeCells += ctx.workerActive[w];
 			}
 		}
 
@@ -1316,6 +1417,7 @@ public:
 		m_probeNormal = b3Vec3_axisY;
 		m_probeDistance = 0.0f;
 		m_random = 0x9E3779B9u;
+		ResetFrameHistory();
 	}
 
 	~VortexelSample() override
@@ -1328,10 +1430,12 @@ public:
 		b3vSystem_Destroy( m_system );
 		m_system = nullptr;
 		m_shapes = VortexelShapes();
+		ResetFrameHistory();
 	}
 
 	void CreateSystem( const b3vSystemDef& def )
 	{
+		ResetFrameHistory();
 		m_budget = b3vComputeSystemMemory( &def );
 		b3vMemoryLimits limits = def.limits;
 		bool withinLimits = m_budget.totalBytes >= 0 && m_budget.geometryBytes <= limits.geometryBytes &&
@@ -1426,10 +1530,21 @@ public:
 		if ( timeStep > 0.0f && m_system != nullptr )
 		{
 			m_time += timeStep;
+			uint64_t preTicks = b3GetTicks();
 			PreSystemStep( timeStep );
+			float preMs = b3GetMilliseconds( preTicks );
+
+			uint64_t sysTicks = b3GetTicks();
 			b3vSystem_Step( m_system, m_camera->m_pivot, timeStep );
+			float sysMs = b3GetMilliseconds( sysTicks );
+
+			uint64_t postTicks = b3GetTicks();
 			CountThermalEvents();
 			PostSystemStep( timeStep );
+			float postMs = b3GetMilliseconds( postTicks );
+
+			b3vSystemStats stats = b3vSystem_GetStats( m_system );
+			PushStepTiming( sysMs, preMs + postMs, stats );
 		}
 	}
 
@@ -1470,6 +1585,7 @@ public:
 			return;
 		}
 
+		uint64_t renderTicks = b3GetTicks();
 		if ( m_drawFlags != 0u )
 		{
 			VortexelDrawContext full;
@@ -1511,6 +1627,7 @@ public:
 		RenderProbe();
 		RenderExtras();
 		RenderCursorTool();
+		AttachRenderTiming( b3GetMilliseconds( renderTicks ) );
 	}
 
 	virtual void RenderExtras()
@@ -1757,33 +1874,60 @@ public:
 
 	void RenderWindSlice()
 	{
+		b3vTurbulence* turbulence = b3vSystem_GetTurbulence( m_system );
+		if ( turbulence == nullptr )
+		{
+			return;
+		}
+
 		float originX, originZ;
 		int half;
 		SliceGrid( &originX, &originZ, &half );
 		float spacing = m_sliceSpacing;
 		float maxSpeed = m_sliceMaxSpeed > 0.5f ? m_sliceMaxSpeed : 0.5f;
+		b3Pos anchor = b3vSystem_GetAnchor( m_system );
+
+		m_sliceWorld.clear();
+		m_sliceLocals.clear();
+		int halfSquared = half * half;
 		for ( int i = -half; i <= half; ++i )
 		{
 			for ( int j = -half; j <= half; ++j )
 			{
-				if ( i * i + j * j > half * half )
+				if ( i * i + j * j > halfSquared )
 				{
 					continue;
 				}
 
 				b3Pos p = { originX + spacing * (float)i, m_sliceHeight, originZ + spacing * (float)j };
-				b3Vec3 wind = b3vSystem_SampleWind( m_system, p );
-				float speed = b3Length( wind );
-				if ( speed < 0.05f )
-				{
-					continue;
-				}
-
-				float t = speed / maxSpeed;
-				float length = spacing * 0.9f * ( t < 0.2f ? 0.2f : ( t > 1.0f ? 1.0f : t ) );
-				b3Pos tip = b3OffsetPos( p, b3MulSV( length / speed, wind ) );
-				DrawArrowEx( p, tip, SpeedColor( t ), 2.5f, OVERLAY_THICKNESS_PIXELS, OVERLAY_OCCLUSION_DIM, 0.3f );
+				m_sliceWorld.push_back( p );
+				m_sliceLocals.push_back( b3vToLocal( anchor, p ) );
 			}
+		}
+
+		int32_t count = (int32_t)m_sliceLocals.size();
+		if ( count <= 0 )
+		{
+			return;
+		}
+
+		m_sliceWinds.resize( (size_t)count );
+		b3vTurbulence_SampleWindBatch( turbulence, m_sliceLocals.data(), m_sliceWinds.data(), count );
+
+		for ( int32_t idx = 0; idx < count; ++idx )
+		{
+			b3Vec3 wind = m_sliceWinds[idx];
+			float speed = b3Length( wind );
+			if ( speed < 0.05f )
+			{
+				continue;
+			}
+
+			b3Pos p = m_sliceWorld[idx];
+			float t = speed / maxSpeed;
+			float length = spacing * 0.9f * ( t < 0.2f ? 0.2f : ( t > 1.0f ? 1.0f : t ) );
+			b3Pos tip = b3OffsetPos( p, b3MulSV( length / speed, wind ) );
+			DrawArrowEx( p, tip, SpeedColor( t ), 2.5f, OVERLAY_THICKNESS_PIXELS, OVERLAY_OCCLUSION_DIM, 0.3f );
 		}
 	}
 
@@ -2250,7 +2394,7 @@ public:
 
 	void StepSmoke( SampleSmokeField* smoke, float timeStep )
 	{
-		smoke->Step( timeStep, b3vSystem_GetTurbulence( m_system ), b3vSystem_GetGeometry( m_system ) );
+		smoke->Step( timeStep, b3vSystem_GetTurbulence( m_system ), b3vSystem_GetGeometry( m_system ), &m_pool );
 	}
 
 	void AddHeatSource( b3vHeatSourceType type, b3Pos position, float radius, float rate, float lifetime )
@@ -2488,6 +2632,197 @@ public:
 		ImGui::PopID();
 	}
 
+	static constexpr int kFrameHistory = 256;
+
+	void ResetFrameHistory()
+	{
+		m_frameCount = 0;
+		m_hasPendingRender = false;
+		m_lastRenderMs = 0.0f;
+		m_lastNonRenderMs = 0.0f;
+		for ( int i = 0; i < kFrameHistory; ++i )
+		{
+			m_frameAxis[i] = (float)i;
+		}
+	}
+
+	static void AppendSeries( float* buffer, int count, float value )
+	{
+		if ( count >= kFrameHistory )
+		{
+			memmove( buffer, buffer + 1, (size_t)( kFrameHistory - 1 ) * sizeof( float ) );
+			buffer[kFrameHistory - 1] = value;
+		}
+		else
+		{
+			buffer[count] = value;
+		}
+	}
+
+	void PushStepTiming( float systemWallMs, float sampleSimMs, const b3vSystemStats& stats )
+	{
+		float geom = stats.geometry.stepMilliseconds;
+		float turb = stats.turbulence.stepMilliseconds;
+		float therm = stats.thermal.stepMilliseconds;
+		float phys = stats.physics.stepMilliseconds;
+		float bridge = systemWallMs - ( geom + turb + therm + phys );
+		if ( bridge < 0.0f )
+		{
+			bridge = 0.0f;
+		}
+
+		float nonRender = systemWallMs + sampleSimMs;
+		float total = nonRender + m_lastRenderMs;
+		AppendSeries( m_frameTotal, m_frameCount, total );
+		AppendSeries( m_frameGeom, m_frameCount, geom );
+		AppendSeries( m_frameTurb, m_frameCount, turb );
+		AppendSeries( m_frameTherm, m_frameCount, therm );
+		AppendSeries( m_framePhys, m_frameCount, phys );
+		AppendSeries( m_frameBridge, m_frameCount, bridge );
+		AppendSeries( m_frameSampleSim, m_frameCount, sampleSimMs );
+		AppendSeries( m_frameRender, m_frameCount, m_lastRenderMs );
+		if ( m_frameCount < kFrameHistory )
+		{
+			m_frameCount += 1;
+		}
+		m_lastNonRenderMs = nonRender;
+		m_hasPendingRender = true;
+	}
+
+	void AttachRenderTiming( float renderMs )
+	{
+		m_lastRenderMs = renderMs;
+		if ( m_hasPendingRender && m_frameCount > 0 )
+		{
+			int idx = m_frameCount - 1;
+			m_frameRender[idx] = renderMs;
+			m_frameTotal[idx] = m_lastNonRenderMs + renderMs;
+			m_hasPendingRender = false;
+		}
+	}
+
+	static void ComputeSeriesStats( const float* data, int count, float* outAvg, float* outP95, float* outMax )
+	{
+		if ( count <= 0 )
+		{
+			*outAvg = 0.0f;
+			*outP95 = 0.0f;
+			*outMax = 0.0f;
+			return;
+		}
+
+		float sorted[kFrameHistory];
+		double sum = 0.0;
+		float peak = 0.0f;
+		for ( int i = 0; i < count; ++i )
+		{
+			float v = data[i];
+			sorted[i] = v;
+			sum += (double)v;
+			peak = v > peak ? v : peak;
+		}
+		std::sort( sorted, sorted + count );
+		int p95Index = (int)( 0.95f * (float)( count - 1 ) );
+		*outAvg = (float)( sum / (double)count );
+		*outP95 = sorted[p95Index];
+		*outMax = peak;
+	}
+
+	void DrawFrameTimeRow( const char* label, const float* series ) const
+	{
+		float cur = m_frameCount > 0 ? series[m_frameCount - 1] : 0.0f;
+		double sum = 0.0;
+		for ( int i = 0; i < m_frameCount; ++i )
+		{
+			sum += (double)series[i];
+		}
+		float avg = m_frameCount > 0 ? (float)( sum / (double)m_frameCount ) : 0.0f;
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted( label );
+		ImGui::TableNextColumn();
+		ImGui::Text( "%.2f", (double)cur );
+		ImGui::TableNextColumn();
+		ImGui::Text( "%.2f", (double)avg );
+	}
+
+	void DrawMetricsTab() override
+	{
+		ImGui::PushID( "VortexelMetrics" );
+		if ( ImGui::BeginTabItem( "Vortexel Frame Time" ) )
+		{
+			float avgTotal = 0.0f;
+			float p95Total = 0.0f;
+			float maxTotal = 0.0f;
+			ComputeSeriesStats( m_frameTotal, m_frameCount, &avgTotal, &p95Total, &maxTotal );
+
+			float avgTurb = 0.0f;
+			float avgPhys = 0.0f;
+			float avgTherm = 0.0f;
+			float avgGeom = 0.0f;
+			float avgSample = 0.0f;
+			float avgRender = 0.0f;
+			if ( m_frameCount > 0 )
+			{
+				for ( int i = 0; i < m_frameCount; ++i )
+				{
+					avgTurb += m_frameTurb[i];
+					avgPhys += m_framePhys[i];
+					avgTherm += m_frameTherm[i];
+					avgGeom += m_frameGeom[i];
+					avgSample += m_frameSampleSim[i];
+					avgRender += m_frameRender[i];
+				}
+				float invN = 1.0f / (float)m_frameCount;
+				avgTurb *= invN;
+				avgPhys *= invN;
+				avgTherm *= invN;
+				avgGeom *= invN;
+				avgSample *= invN;
+				avgRender *= invN;
+			}
+
+			ImGui::Text( "Total avg %.2f ms  p95 %.2f ms  max %.2f ms | Turb %.2f  Phys %.2f  Therm %.2f  Geom %.2f  Sample %.2f  Render %.2f",
+						 (double)avgTotal, (double)p95Total, (double)maxTotal, (double)avgTurb, (double)avgPhys,
+						 (double)avgTherm, (double)avgGeom, (double)avgSample, (double)avgRender );
+
+			ImPlot::PushStyleVar( ImPlotStyleVar_MinorAlpha, 1.0f );
+			ImPlot::PushStyleColor( ImPlotCol_AxisGrid, IM_COL32( 255, 255, 255, 15 ) );
+
+			ImVec2 plotSize = ImGui::GetContentRegionAvail();
+			if ( ImPlot::BeginPlot( "VortexelFramePlot", plotSize, ImPlotFlags_NoTitle ) )
+			{
+				float yMax = maxTotal > 4.0f ? maxTotal * 1.1f : 4.4f;
+				ImPlot::SetupAxes( nullptr, "ms" );
+				ImPlot::SetupAxisLimits( ImAxis_X1, 0.0, (double)( kFrameHistory - 1 ), ImPlotCond_Always );
+				ImPlot::SetupAxisLimits( ImAxis_Y1, 0.0, (double)yMax, ImPlotCond_Always );
+				if ( m_frameCount > 0 )
+				{
+					ImPlot::SetNextLineStyle( ImVec4( 1.0f, 1.0f, 1.0f, 1.0f ), 1.8f );
+					ImPlot::PlotLine( "total", m_frameAxis, m_frameTotal, m_frameCount );
+					ImPlot::SetNextLineStyle( ImVec4( 0.25f, 0.85f, 1.0f, 1.0f ) );
+					ImPlot::PlotLine( "turbulence", m_frameAxis, m_frameTurb, m_frameCount );
+					ImPlot::SetNextLineStyle( ImVec4( 0.95f, 0.65f, 0.2f, 1.0f ) );
+					ImPlot::PlotLine( "physics", m_frameAxis, m_framePhys, m_frameCount );
+					ImPlot::SetNextLineStyle( ImVec4( 1.0f, 0.35f, 0.25f, 1.0f ) );
+					ImPlot::PlotLine( "thermal", m_frameAxis, m_frameTherm, m_frameCount );
+					ImPlot::SetNextLineStyle( ImVec4( 0.45f, 0.95f, 0.45f, 1.0f ) );
+					ImPlot::PlotLine( "geometry", m_frameAxis, m_frameGeom, m_frameCount );
+					ImPlot::SetNextLineStyle( ImVec4( 0.85f, 0.45f, 1.0f, 1.0f ) );
+					ImPlot::PlotLine( "cloth/smoke", m_frameAxis, m_frameSampleSim, m_frameCount );
+					ImPlot::SetNextLineStyle( ImVec4( 0.6f, 0.7f, 0.9f, 1.0f ) );
+					ImPlot::PlotLine( "render", m_frameAxis, m_frameRender, m_frameCount );
+				}
+				ImPlot::EndPlot();
+			}
+
+			ImPlot::PopStyleColor();
+			ImPlot::PopStyleVar();
+			ImGui::EndTabItem();
+		}
+		ImGui::PopID();
+	}
+
 	void DrawSystemStats()
 	{
 		if ( m_system == nullptr )
@@ -2516,6 +2851,48 @@ public:
 							stats.thermal.burningCount, stats.thermal.burnedOutCount );
 		ImGui::TextWrapped( "Particles %d / %d, resting %d, wake-ups %d", stats.physics.particleCount,
 							m_particleCapacity, stats.physics.restingCount, stats.physics.wakeUps );
+
+		ImGui::PushID( "FrameTime" );
+		ImGui::SeparatorText( "Frametime" );
+		float avgTotal = 0.0f;
+		float p95Total = 0.0f;
+		float maxTotal = 0.0f;
+		ComputeSeriesStats( m_frameTotal, m_frameCount, &avgTotal, &p95Total, &maxTotal );
+		float curTotal = m_frameCount > 0 ? m_frameTotal[m_frameCount - 1] : 0.0f;
+		ImVec4 budgetColor = avgTotal < 4.0f ? ImVec4( 0.4f, 0.95f, 0.45f, 1.0f )
+											 : ( avgTotal < 8.0f ? ImVec4( 1.0f, 0.85f, 0.3f, 1.0f )
+																 : ImVec4( 1.0f, 0.35f, 0.35f, 1.0f ) );
+		ImGui::PushStyleColor( ImGuiCol_Text, budgetColor );
+		ImGui::TextWrapped( "Total %.2f ms (avg %.2f, p95 %.2f, max %.2f)", (double)curTotal, (double)avgTotal,
+							(double)p95Total, (double)maxTotal );
+		ImGui::PopStyleColor();
+
+		float plotScale = maxTotal > 4.0f ? maxTotal * 1.15f : 4.0f;
+		ImGui::PlotLines( "##total_ms", m_frameTotal, m_frameCount > 0 ? m_frameCount : 1, 0, nullptr, 0.0f, plotScale,
+						  ImVec2( -1.0f, 42.0f ) );
+
+		if ( ImGui::BeginTable( "##stages", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg ) )
+		{
+			ImGui::TableSetupColumn( "Stage", ImGuiTableColumnFlags_WidthStretch );
+			ImGui::TableSetupColumn( "Cur", ImGuiTableColumnFlags_WidthFixed, 3.6f * ImGui::GetFontSize() );
+			ImGui::TableSetupColumn( "Avg", ImGuiTableColumnFlags_WidthFixed, 3.6f * ImGui::GetFontSize() );
+			ImGui::TableHeadersRow();
+			DrawFrameTimeRow( "Turbulence", m_frameTurb );
+			DrawFrameTimeRow( "Physics", m_framePhys );
+			DrawFrameTimeRow( "Thermal", m_frameTherm );
+			DrawFrameTimeRow( "Geometry", m_frameGeom );
+			DrawFrameTimeRow( "Bridge", m_frameBridge );
+			DrawFrameTimeRow( "Cloth/Smoke", m_frameSampleSim );
+			DrawFrameTimeRow( "Render", m_frameRender );
+			ImGui::EndTable();
+		}
+
+		if ( ImGui::Button( m_context->showMetrics ? "Hide Metrics Drawer (M)" : "Open Metrics Drawer (M)",
+							ImVec2( -1.0f, 0.0f ) ) )
+		{
+			m_context->showMetrics = !m_context->showMetrics;
+		}
+		ImGui::PopID();
 	}
 
 	VortexelTaskPool m_pool;
@@ -2562,6 +2939,22 @@ public:
 	int m_burnedOut = 0;
 	int m_extinguished = 0;
 	int m_lastEventCount = 0;
+	std::vector<b3Pos> m_sliceWorld;
+	std::vector<b3Vec3> m_sliceLocals;
+	std::vector<b3Vec3> m_sliceWinds;
+	float m_frameAxis[kFrameHistory] = {};
+	float m_frameTotal[kFrameHistory] = {};
+	float m_frameGeom[kFrameHistory] = {};
+	float m_frameTurb[kFrameHistory] = {};
+	float m_frameTherm[kFrameHistory] = {};
+	float m_framePhys[kFrameHistory] = {};
+	float m_frameBridge[kFrameHistory] = {};
+	float m_frameSampleSim[kFrameHistory] = {};
+	float m_frameRender[kFrameHistory] = {};
+	int m_frameCount = 0;
+	float m_lastRenderMs = 0.0f;
+	float m_lastNonRenderMs = 0.0f;
+	bool m_hasPendingRender = false;
 };
 
 static const char* const kGeometryTools[] = { "Raycast Probe", "Build Brush", "Debris Burst", "Grab Bodies" };

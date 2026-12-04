@@ -64,6 +64,12 @@ typedef struct StepContext
 	const b3vDynamicCollider* colliders;
 	int32_t colliderCount;
 	float subStep;
+	float invLinearDamp;
+	float invAngularDamp;
+	float gravityLength;
+	bool hasMovingColliders;
+	b3Vec3 movingMin;
+	b3Vec3 movingMax;
 } StepContext;
 
 static bool IsFiniteVec3( b3Vec3 v )
@@ -754,13 +760,14 @@ static b3Vec3 HorizontalPart( b3Vec3 v, b3Vec3 up )
 	return b3MulSub( v, b3Dot( v, up ), up );
 }
 
-static void ApplyWindWake( const b3vPhysics* physics, const b3vParticleShape* shape, b3vParticle* particle, int32_t index )
+static void ApplyWindWake( const StepContext* context, const b3vParticleShape* shape, b3vParticle* particle, int32_t index )
 {
+	const b3vPhysics* physics = context->physics;
 	const b3vPhysicsDef* def = &physics->def;
 	b3Vec3 relative = b3Sub( physics->windCache[index], particle->linearVelocity );
 	float speed = b3Length( relative );
 	float drive = shape->windResponse / particle->scale * speed;
-	float grip = shape->friction * b3Length( def->gravity );
+	float grip = shape->friction * context->gravityLength;
 	if ( !( drive > grip ) || !( speed > 1.0e-6f ) )
 	{
 		return;
@@ -784,9 +791,10 @@ static void ApplyWindWake( const b3vPhysics* physics, const b3vParticleShape* sh
 	particle->restTime = -def->wakeCooldown;
 }
 
-static b3Vec3 ThinAirAcceleration( const b3vPhysics* physics, const b3vParticle* particle, int32_t index, b3Vec3 relative,
+static b3Vec3 ThinAirAcceleration( const StepContext* context, const b3vParticle* particle, int32_t index, b3Vec3 relative,
 								   b3Vec3* angularAcceleration )
 {
+	const b3vPhysics* physics = context->physics;
 	const b3vPhysicsDef* def = &physics->def;
 	b3Vec3 up = def->upAxis;
 	b3Vec3 horizontal = HorizontalPart( relative, up );
@@ -798,7 +806,7 @@ static b3Vec3 ThinAirAcceleration( const b3vPhysics* physics, const b3vParticle*
 	}
 
 	float descent = b3vMaxFloat( 0.0f, -b3Dot( particle->linearVelocity, up ) );
-	float glide = b3vMinFloat( def->wakeLiftScale * windSpeed * descent, 0.5f * b3Length( def->gravity ) );
+	float glide = b3vMinFloat( def->wakeLiftScale * windSpeed * descent, 0.5f * context->gravityLength );
 
 	b3Vec3 direction = b3MulSV( 1.0f / windSpeed, horizontal );
 	b3Vec3 pitch = b3Cross( up, direction );
@@ -809,8 +817,9 @@ static b3Vec3 ThinAirAcceleration( const b3vPhysics* physics, const b3vParticle*
 	return b3MulSV( glide, up );
 }
 
-static void IntegrateVelocity( const b3vPhysics* physics, b3vParticle* particle, int32_t index, float subStep )
+static void IntegrateVelocity( const StepContext* context, b3vParticle* particle, int32_t index, float subStep )
 {
+	const b3vPhysics* physics = context->physics;
 	const b3vPhysicsDef* def = &physics->def;
 	const b3vParticleShape* shape = physics->shapes + particle->shapeIndex;
 	bool resting = ( particle->flags & B3V_PARTICLE_RESTING ) != 0;
@@ -825,12 +834,12 @@ static void IntegrateVelocity( const b3vPhysics* physics, b3vParticle* particle,
 		b3Vec3 angularAcceleration = b3Vec3_zero;
 		if ( ( shape->flags & B3V_SHAPE_THIN ) != 0 && touching == false )
 		{
-			acceleration = b3Add( acceleration, ThinAirAcceleration( physics, particle, index, relative, &angularAcceleration ) );
+			acceleration = b3Add( acceleration, ThinAirAcceleration( context, particle, index, relative, &angularAcceleration ) );
 		}
 		b3Vec3 v = b3MulAdd( particle->linearVelocity, subStep, acceleration );
-		v = b3MulSV( 1.0f / ( 1.0f + subStep * def->linearDamping ), v );
+		v = b3MulSV( context->invLinearDamp, v );
 		b3Vec3 w = b3MulAdd( particle->angularVelocity, subStep, angularAcceleration );
-		w = b3MulSV( 1.0f / ( 1.0f + subStep * def->angularDamping ), w );
+		w = b3MulSV( context->invAngularDamp, w );
 		particle->linearVelocity = ClampLength( v, def->maxLinearSpeed );
 		particle->angularVelocity = ClampLength( w, def->maxAngularSpeed );
 	}
@@ -846,7 +855,7 @@ static void IntegrateVelocity( const b3vPhysics* physics, b3vParticle* particle,
 	}
 	else if ( ( shape->flags & B3V_SHAPE_THIN ) == 0 && resting && particle->restTime >= 0.0f )
 	{
-		ApplyWindWake( physics, shape, particle, index );
+		ApplyWindWake( context, shape, particle, index );
 	}
 }
 
@@ -861,9 +870,10 @@ static void IntegrateTask( int32_t startIndex, int32_t endIndex, int32_t workerI
 	for ( int32_t i = startIndex; i < endIndex; ++i )
 	{
 		b3vParticle* particle = physics->particles + i;
-		IntegrateVelocity( physics, particle, i, h );
+		IntegrateVelocity( context, particle, i, h );
 
-		if ( ( particle->flags & B3V_PARTICLE_RESTING ) == 0 )
+		bool awake = ( particle->flags & B3V_PARTICLE_RESTING ) == 0;
+		if ( awake )
 		{
 			ClearFlags( particle, B3V_PARTICLE_CONTACT_MASK );
 			particle->position = b3MulAdd( particle->position, h, particle->linearVelocity );
@@ -873,11 +883,21 @@ static void IntegrateTask( int32_t startIndex, int32_t endIndex, int32_t workerI
 			{
 				SolveTerrainContact( physics, particle, h );
 			}
+			if ( context->colliderCount > 0 )
+			{
+				SolveColliderContacts( context, particle );
+			}
 		}
-
-		if ( context->colliderCount > 0 )
+		else if ( context->hasMovingColliders )
 		{
-			SolveColliderContacts( context, particle );
+			float r = physics->shapes[particle->shapeIndex].circumRadius * particle->scale;
+			b3Vec3 p = particle->position;
+			if ( p.x + r >= context->movingMin.x && p.x - r <= context->movingMax.x &&
+				 p.y + r >= context->movingMin.y && p.y - r <= context->movingMax.y &&
+				 p.z + r >= context->movingMin.z && p.z - r <= context->movingMax.z )
+			{
+				SolveColliderContacts( context, particle );
+			}
 		}
 	}
 }
@@ -1157,9 +1177,33 @@ void b3vPhysics_Step( b3vPhysics* physics, float timeStep )
 	StepContext context = { 0 };
 	context.physics = physics;
 	context.subStep = timeStep / (float)physics->def.subStepCount;
+	context.invLinearDamp = 1.0f / ( 1.0f + context.subStep * physics->def.linearDamping );
+	context.invAngularDamp = 1.0f / ( 1.0f + context.subStep * physics->def.angularDamping );
+	context.gravityLength = b3Length( physics->def.gravity );
 	if ( physics->def.geometry != NULL )
 	{
 		context.colliders = b3vGeometry_GetColliders( physics->def.geometry, &context.colliderCount );
+		b3Vec3 mMin = { FLT_MAX, FLT_MAX, FLT_MAX };
+		b3Vec3 mMax = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		for ( int32_t i = 0; i < context.colliderCount; ++i )
+		{
+			const b3vDynamicCollider* col = context.colliders + i;
+			if ( ( col->flags & B3V_COLLIDER_PUSHES_PARTICLES ) == 0u )
+			{
+				continue;
+			}
+			if ( b3LengthSquared( col->linearVelocity ) == 0.0f && b3LengthSquared( col->angularVelocity ) == 0.0f )
+			{
+				continue;
+			}
+			float reach = fabsf( col->halfExtents.x ) + fabsf( col->halfExtents.y ) + fabsf( col->halfExtents.z ) + 0.01f;
+			b3Vec3 ext = { reach, reach, reach };
+			mMin = b3Min( mMin, b3Sub( col->center, ext ) );
+			mMax = b3Max( mMax, b3Add( col->center, ext ) );
+			context.hasMovingColliders = true;
+		}
+		context.movingMin = mMin;
+		context.movingMax = mMax;
 	}
 
 	int32_t count = physics->particleCount;
