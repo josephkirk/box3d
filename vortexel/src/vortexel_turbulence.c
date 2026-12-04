@@ -70,11 +70,8 @@ struct b3vTurbulence
 	// Absolute cell coordinate of cell (0, 0, 0).
 	int32_t origin[3];
 	int32_t occlusionPerCell;
-	float invCellSize;
 	float time;
 	int64_t byteCount;
-	b3Vec3 indoorMin;
-	b3Vec3 indoorMax;
 	bool allocated;
 	bool enabled;
 	bool hasOrigin;
@@ -97,6 +94,9 @@ typedef struct PassContext
 	bool hasWindColliders;
 	b3Vec3 windColliderMin;
 	b3Vec3 windColliderMax;
+	bool hasIndoor;
+	b3Vec3 indoorMin;
+	b3Vec3 indoorMax;
 } PassContext;
 
 // Definition, memory and lifetime
@@ -314,7 +314,6 @@ b3vTurbulence* b3vTurbulence_Create( const b3vTurbulenceDef* def )
 	t->def = *def;
 	t->byteCount = b3vComputeTurbulenceMemory( def );
 	t->occlusionPerCell = def->geometry != NULL ? OcclusionPerCell( def ) : 0;
-	t->invCellSize = 1.0f / def->cellSize;
 	t->cells[0] = def->cellCountX;
 	t->cells[1] = def->cellCountY;
 	t->cells[2] = def->cellCountZ;
@@ -468,8 +467,8 @@ static b3Vec3 GridToLocal( const b3vTurbulence* t, b3Vec3 g )
 
 static b3Vec3 LocalToGrid( const b3vTurbulence* t, b3Vec3 p )
 {
-	float invH = t->invCellSize;
-	b3Vec3 g = { p.x * invH - (float)t->origin[0], p.y * invH - (float)t->origin[1], p.z * invH - (float)t->origin[2] };
+	float h = t->def.cellSize;
+	b3Vec3 g = { p.x / h - (float)t->origin[0], p.y / h - (float)t->origin[1], p.z / h - (float)t->origin[2] };
 	return g;
 }
 
@@ -515,8 +514,7 @@ static bool VisitIndoorVolume( int32_t item, void* context )
 
 static float IndoorWeight( const b3vTurbulence* t, b3Vec3 p )
 {
-	if ( t->indoorCount == 0 || p.x < t->indoorMin.x || p.x > t->indoorMax.x || p.y < t->indoorMin.y ||
-		 p.y > t->indoorMax.y || p.z < t->indoorMin.z || p.z > t->indoorMax.z )
+	if ( t->indoorCount == 0 )
 	{
 		return 0.0f;
 	}
@@ -536,8 +534,6 @@ void b3vTurbulence_SetIndoorVolumes( b3vTurbulence* turbulence, const b3vIndoorV
 	b3vTurbulence* t = turbulence;
 	count = volumes != NULL ? b3vClampInt( count, 0, t->def.indoorVolumeCapacity ) : 0;
 
-	b3Vec3 iMin = { FLT_MAX, FLT_MAX, FLT_MAX };
-	b3Vec3 iMax = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
 	for ( int32_t i = 0; i < count; ++i )
 	{
 		b3vIndoorVolume* volume = t->indoorVolumes + i;
@@ -560,13 +556,9 @@ void b3vTurbulence_SetIndoorVolumes( b3vTurbulence* turbulence, const b3vIndoorV
 
 		t->indoorBounds[i].lowerBound = b3Sub( volume->center, extents );
 		t->indoorBounds[i].upperBound = b3Add( volume->center, extents );
-		iMin = b3Min( iMin, t->indoorBounds[i].lowerBound );
-		iMax = b3Max( iMax, t->indoorBounds[i].upperBound );
 	}
 
 	t->indoorCount = count;
-	t->indoorMin = iMin;
-	t->indoorMax = iMax;
 	b3vSpatialHash_BuildBoxes( &t->indoorHash, t->indoorBounds, NULL, count );
 }
 
@@ -845,6 +837,9 @@ static void MaskTask( int32_t startRow, int32_t endRow, int32_t workerIndex, voi
 	b3Vec3 colMax = context->windColliderMax;
 	int32_t colliderCount = context->colliderCount;
 	const b3vDynamicCollider* colliders = context->colliders;
+	bool hasIndoor = context->hasIndoor;
+	b3Vec3 indMin = context->indoorMin;
+	b3Vec3 indMax = context->indoorMax;
 
 	for ( int32_t r = startRow; r < endRow; ++r )
 	{
@@ -857,6 +852,7 @@ static void MaskTask( int32_t startRow, int32_t endRow, int32_t workerIndex, voi
 		int32_t ky = ( oy + y ) * k;
 		int32_t kz = ( oz + z ) * k;
 		bool rowInCollider = hasWindColliders && py >= colMin.y && py <= colMax.y && pz >= colMin.z && pz <= colMax.z;
+		bool rowInIndoor = hasIndoor && py >= indMin.y && py <= indMax.y && pz >= indMin.z && pz <= indMax.z;
 
 		for ( int32_t x = 0; x < nx; ++x, ++c )
 		{
@@ -903,7 +899,7 @@ static void MaskTask( int32_t startRow, int32_t endRow, int32_t workerIndex, voi
 				}
 			}
 
-			float indoor = IndoorWeight( t, center );
+			float indoor = ( rowInIndoor && center.x >= indMin.x && center.x <= indMax.x ) ? IndoorWeight( t, center ) : 0.0f;
 			if ( solid )
 			{
 				flags |= B3V_CELL_SOLID;
@@ -1081,7 +1077,7 @@ static void AdvectTask( int32_t startRow, int32_t endRow, int32_t workerIndex, v
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
-	float scale = context->timeStep * t->invCellSize;
+	float scale = context->timeStep * context->invCellSize;
 	int32_t nx = t->cells[0];
 	int32_t ny = t->cells[1];
 	int32_t sz = nx * ny;
@@ -1211,8 +1207,9 @@ static void CellVelocityTask( int32_t startRow, int32_t endRow, int32_t workerIn
 static void CurlTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
-	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	float inverse = 0.5f * t->invCellSize;
+	const PassContext* context = (const PassContext*)taskContext;
+	b3vTurbulence* t = context->turbulence;
+	float inverse = 0.5f * context->invCellSize;
 	int32_t nx = t->cells[0];
 	int32_t ny = t->cells[1];
 	int32_t nz = t->cells[2];
@@ -1246,8 +1243,9 @@ static void CurlTask( int32_t startRow, int32_t endRow, int32_t workerIndex, voi
 static void ConfinementForceTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
-	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	float inverse = 0.5f * t->invCellSize;
+	const PassContext* context = (const PassContext*)taskContext;
+	b3vTurbulence* t = context->turbulence;
+	float inverse = 0.5f * context->invCellSize;
 	float scale = t->def.vorticityStrength * t->def.cellSize;
 	int32_t nx = t->cells[0];
 	int32_t ny = t->cells[1];
@@ -1428,8 +1426,9 @@ static bool IsEnclosedCellStrides( const uint8_t* flags, int32_t nx, int32_t ny,
 static void DivergenceTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
-	b3vTurbulence* t = ( (PassContext*)taskContext )->turbulence;
-	float invH = t->invCellSize;
+	const PassContext* context = (const PassContext*)taskContext;
+	b3vTurbulence* t = context->turbulence;
+	float invH = context->invCellSize;
 	int32_t nx = t->cells[0];
 	int32_t ny = t->cells[1];
 	int32_t fxDimX = t->faceDims[0][0];
@@ -1515,7 +1514,6 @@ static void RelaxTask( int32_t startRow, int32_t endRow, int32_t workerIndex, vo
 	const uint8_t* flags = t->cellFlags;
 	const float* div = t->divergence;
 	float* pressure = t->pressure;
-	const float inv6 = 1.0f / 6.0f;
 
 	for ( int32_t r = startRow; r < endRow; ++r )
 	{
@@ -1561,7 +1559,7 @@ static void RelaxTask( int32_t startRow, int32_t endRow, int32_t workerIndex, vo
 					float sum = ( ( ( ( pressure[c - 1] + pressure[c + 1] ) + pressure[c - nx] ) + pressure[c + nx] ) +
 								  pressure[c - sz] ) +
 								pressure[c + sz];
-					float target = ( sum - h2 * div[c] ) * inv6;
+					float target = ( sum - h2 * div[c] ) / 6.0f;
 					pressure[c] += relax * ( target - pressure[c] );
 				}
 				else
@@ -1661,7 +1659,7 @@ static void GradientTask( int32_t startRow, int32_t endRow, int32_t workerIndex,
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
-	float invH = t->invCellSize;
+	float invH = context->invCellSize;
 	int32_t nx = t->cells[0];
 	int32_t ny = t->cells[1];
 	int32_t sz = nx * ny;
@@ -1817,9 +1815,22 @@ static void Simulate( b3vTurbulence* t, b3Pos focus, float timeStep )
 	context.turbulence = t;
 	context.timeStep = timeStep;
 	context.factor = 1.0f / ( 1.0f + t->def.velocityDamping * timeStep );
-	context.invCellSize = t->invCellSize;
+	context.invCellSize = 1.0f / t->def.cellSize;
 	float windSpeed = b3vMaxFloat( b3Length( t->def.globalWind ), t->def.minMaskWindSpeed );
 	context.invMaskWindSpeed = 1.0f / ( t->def.cellSize * windSpeed );
+	if ( t->indoorCount > 0 )
+	{
+		b3Vec3 iMin = t->indoorBounds[0].lowerBound;
+		b3Vec3 iMax = t->indoorBounds[0].upperBound;
+		for ( int32_t i = 1; i < t->indoorCount; ++i )
+		{
+			iMin = b3Min( iMin, t->indoorBounds[i].lowerBound );
+			iMax = b3Max( iMax, t->indoorBounds[i].upperBound );
+		}
+		context.hasIndoor = true;
+		context.indoorMin = iMin;
+		context.indoorMax = iMax;
+	}
 
 	if ( t->def.geometry != NULL )
 	{
