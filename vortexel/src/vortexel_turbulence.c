@@ -359,6 +359,7 @@ b3vTurbulence* b3vTurbulence_Create( const b3vTurbulenceDef* def )
 	}
 
 	t->def = *def;
+	(void)b3vSimdHasAvx2();
 	t->byteCount = b3vComputeTurbulenceMemory( def );
 	t->occlusionPerCell = def->geometry != NULL ? OcclusionPerCell( def ) : 0;
 	t->cells[0] = def->cellCountX;
@@ -2437,12 +2438,20 @@ static void Project( b3vTurbulence* t, PassContext* context )
 	RunCellRowPass( t, DivergenceTask, context );
 	t->stats.divergenceInitial = DivergenceRms( t );
 
-	if ( t->coarseFlags != NULL && t->def.pressureIterations >= 4 )
+	if ( t->coarseFlags != NULL && t->def.pressureIterations >= 8 )
 	{
-		int32_t cycles = t->def.pressureIterations >= 50 ? b3vMaxInt( 4, t->def.pressureIterations / 10 ) : 1;
+		int32_t cycles = 1;
+		int32_t smoothIterations = b3vClampInt( t->def.pressureIterations / 6, 1, 4 );
+		int32_t coarseIterations = b3vMinInt( 16, t->def.pressureIterations / 2 );
+		if ( t->def.pressureIterations >= 25 )
+		{
+			cycles = b3vMaxInt( 2, ( t->def.pressureIterations + 11 ) / 12 );
+			smoothIterations = 2;
+			coarseIterations = 10;
+		}
 		for ( int32_t cyc = 0; cyc < cycles; ++cyc )
 		{
-			for ( int32_t s = 0; s < 3; ++s )
+			for ( int32_t s = 0; s < smoothIterations; ++s )
 			{
 				for ( int32_t color = 0; color < 2; ++color )
 				{
@@ -2453,9 +2462,9 @@ static void Project( b3vTurbulence* t, PassContext* context )
 			RunCellRowPass( t, FineResidualTask, context );
 			b3vRunParallelFor( &t->def.taskSystem, RestrictCoarseTask, t->coarseCells[1] * t->coarseCells[2], 64,
 							   context );
-			SolveCoarseLevel( t, 10, 1.45f );
+			SolveCoarseLevel( t, coarseIterations, 1.45f );
 			RunCellRowPass( t, ProlongateTask, context );
-			for ( int32_t s = 0; s < 3; ++s )
+			for ( int32_t s = 0; s < smoothIterations; ++s )
 			{
 				for ( int32_t color = 0; color < 2; ++color )
 				{

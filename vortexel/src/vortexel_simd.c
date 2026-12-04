@@ -22,7 +22,15 @@
 #include <arm_neon.h>
 #endif
 
-#if defined( B3V_HAS_X86_SIMD ) && !defined( _MSC_VER )
+#if defined( B3V_HAS_X86_SIMD )
+static __m128i UnpackBytes4ToI32( uint32_t packed )
+{
+	__m128i zero = _mm_setzero_si128();
+	__m128i bytes = _mm_cvtsi32_si128( (int32_t)packed );
+	return _mm_unpacklo_epi16( _mm_unpacklo_epi8( bytes, zero ), zero );
+}
+
+#if !defined( _MSC_VER )
 static bool QueryCpuidAvx2( void )
 {
 #if defined( __GNUC__ ) || defined( __clang__ )
@@ -32,17 +40,18 @@ static bool QueryCpuidAvx2( void )
 #endif
 }
 #endif
+#endif
 
 bool b3vSimdHasAvx2( void )
 {
 #if defined( B3V_HAS_X86_SIMD )
-	static int32_t s_cached = -1;
-	int32_t cached = s_cached;
+#if defined( _MSC_VER )
+	static volatile long s_cached = -1;
+	long cached = _InterlockedCompareExchange( &s_cached, -1, -1 );
 	if ( cached >= 0 )
 	{
 		return cached != 0;
 	}
-#if defined( _MSC_VER )
 	bool ok = false;
 	int info[4] = { 0, 0, 0, 0 };
 	__cpuid( info, 0 );
@@ -57,11 +66,17 @@ bool b3vSimdHasAvx2( void )
 			ok = ( info[1] & ( 1 << 5 ) ) != 0;
 		}
 	}
-	s_cached = ok ? 1 : 0;
+	_InterlockedExchange( &s_cached, ok ? 1L : 0L );
 	return ok;
 #else
+	static int32_t s_cached = -1;
+	int32_t cached = __atomic_load_n( &s_cached, __ATOMIC_RELAXED );
+	if ( cached >= 0 )
+	{
+		return cached != 0;
+	}
 	bool ok = QueryCpuidAvx2();
-	s_cached = ok ? 1 : 0;
+	__atomic_store_n( &s_cached, ok ? 1 : 0, __ATOMIC_RELAXED );
 	return ok;
 #endif
 #else
@@ -130,7 +145,7 @@ void b3vSimdMaskWeightRow( uint8_t* cellFlags, float* injectionWeight, const uin
 		__m128 w = _mm_mul_ps( _mm_loadu_ps( staticBaseWeight + i ), _mm_sub_ps( vOne, smooth ) );
 		if ( ( packed & maskBroadcast ) != 0u )
 		{
-			__m128i b32 = _mm_cvtepu8_epi32( _mm_cvtsi32_si128( (int32_t)packed ) );
+			__m128i b32 = UnpackBytes4ToI32( packed );
 			__m128i solidMask =
 				_mm_cmpeq_epi32( _mm_and_si128( b32, _mm_set1_epi32( solidFlag ) ), _mm_setzero_si128() );
 			w = _mm_and_ps( w, _mm_castsi128_ps( solidMask ) );
@@ -220,7 +235,7 @@ void b3vSimdDivergenceRow( float* div, const float* fx, const float* fy, const f
 		__m128 d = _mm_mul_ps( _mm_add_ps( _mm_add_ps( dx, dy ), dz ), vInvH );
 		if ( ( packed & maskBroadcast ) != 0u )
 		{
-			__m128i b32 = _mm_cvtepu8_epi32( _mm_cvtsi32_si128( (int32_t)packed ) );
+			__m128i b32 = UnpackBytes4ToI32( packed );
 			__m128i keep = _mm_cmpeq_epi32( _mm_and_si128( b32, _mm_set1_epi32( solidFlag ) ), _mm_setzero_si128() );
 			d = _mm_and_ps( d, _mm_castsi128_ps( keep ) );
 		}
@@ -288,7 +303,7 @@ void b3vSimdGradientRowX( float* fx, const float* p, const uint8_t* flags, int32
 		__m128 newF = _mm_sub_ps( oldF, _mm_mul_ps( diff, vInvH ) );
 		if ( anySolid != 0u )
 		{
-			__m128i b32 = _mm_cvtepu8_epi32( _mm_cvtsi32_si128( (int32_t)( f0 | f1 ) ) );
+			__m128i b32 = UnpackBytes4ToI32( f0 | f1 );
 			__m128i keepMask =
 				_mm_cmpeq_epi32( _mm_and_si128( b32, _mm_set1_epi32( solidFlag ) ), _mm_setzero_si128() );
 			newF = _mm_or_ps( _mm_and_ps( _mm_castsi128_ps( keepMask ), newF ),
@@ -357,7 +372,7 @@ void b3vSimdGradientRowStride( float* f, const float* pLo, const float* pHi, con
 		__m128 newF = _mm_sub_ps( oldF, _mm_mul_ps( diff, vInvH ) );
 		if ( anySolid != 0u )
 		{
-			__m128i b32 = _mm_cvtepu8_epi32( _mm_cvtsi32_si128( (int32_t)( f0 | f1 ) ) );
+			__m128i b32 = UnpackBytes4ToI32( f0 | f1 );
 			__m128i keepMask =
 				_mm_cmpeq_epi32( _mm_and_si128( b32, _mm_set1_epi32( solidFlag ) ), _mm_setzero_si128() );
 			newF = _mm_or_ps( _mm_and_ps( _mm_castsi128_ps( keepMask ), newF ),
@@ -504,7 +519,7 @@ void b3vSimdGlobalWindInteriorRow( float* f, const float* weightsLo, const float
 		__m128 newF = _mm_add_ps( oldF, _mm_mul_ps( alpha, _mm_sub_ps( vTarget, oldF ) ) );
 		if ( anySolid != 0u )
 		{
-			__m128i b32 = _mm_cvtepu8_epi32( _mm_cvtsi32_si128( (int32_t)( f0 | f1 ) ) );
+			__m128i b32 = UnpackBytes4ToI32( f0 | f1 );
 			__m128i keepMask =
 				_mm_cmpeq_epi32( _mm_and_si128( b32, _mm_set1_epi32( solidFlag ) ), _mm_setzero_si128() );
 			newF = _mm_or_ps( _mm_and_ps( _mm_castsi128_ps( keepMask ), newF ),

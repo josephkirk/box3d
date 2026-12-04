@@ -4,7 +4,7 @@
 #include "vortexel_simd.h"
 #include "vortexel_internal.h"
 
-#if !defined( BOX3D_DISABLE_SIMD ) && ( defined( __x86_64__ ) || defined( _M_X64 ) || defined( __i386__ ) || defined( _M_IX86 ) )
+#if !defined( BOX3D_DISABLE_SIMD ) && defined( __AVX2__ )
 
 #if defined( _MSC_VER )
 #pragma warning( push, 0 )
