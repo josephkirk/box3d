@@ -44,4 +44,29 @@ elseif(NOT MSVC)
 	target_compile_options(vortexel_test PRIVATE -Wall -Wextra -pedantic -Wmissing-prototypes)
 endif()
 
+add_executable(vortexel_bench
+	vortexel_test_helpers.h
+	vortexel_test_helpers.c
+	vortexel_bench.c
+)
+
+set_target_properties(vortexel_bench PROPERTIES
+	C_STANDARD 17
+	C_STANDARD_REQUIRED YES
+	C_EXTENSIONS NO
+)
+
+if(BOX3D_COMPILE_WARNING_AS_ERROR)
+	set_target_properties(vortexel_bench PROPERTIES COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+target_include_directories(vortexel_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(vortexel_bench PRIVATE box3d_vortexel box3d)
+
+if(MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+	target_compile_options(vortexel_bench PRIVATE /Wall /wd4820 /wd5045 /wd4061 /wd4711 /wd4710)
+elseif(NOT MSVC)
+	target_compile_options(vortexel_bench PRIVATE -Wall -Wextra -pedantic -Wmissing-prototypes)
+endif()
+
 source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" PREFIX "" FILES ${BOX3D_VORTEXEL_TEST_FILES})
