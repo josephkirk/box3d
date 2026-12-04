@@ -578,6 +578,11 @@ public:
 		Reset();
 	}
 
+	static bool IsFiniteVec3( b3Vec3 v )
+	{
+		return isfinite( v.x ) && isfinite( v.y ) && isfinite( v.z );
+	}
+
 	void Reset()
 	{
 		for ( int k = 0; k < kClothCount; ++k )
@@ -593,7 +598,7 @@ public:
 
 	void Step( float timeStep, const b3vTurbulence* turbulence, const b3vGeometry* geometry )
 	{
-		if ( timeStep <= 0.0f )
+		if ( !isfinite( timeStep ) || timeStep <= 0.0f )
 		{
 			return;
 		}
@@ -601,6 +606,13 @@ public:
 		if ( turbulence != nullptr )
 		{
 			b3vTurbulence_SampleWindBatch( turbulence, m_position, m_wind, kClothCount );
+			for ( int k = 0; k < kClothCount; ++k )
+			{
+				if ( !IsFiniteVec3( m_wind[k] ) )
+				{
+					m_wind[k] = b3Vec3_zero;
+				}
+			}
 		}
 		else
 		{
@@ -612,9 +624,10 @@ public:
 
 		GatherColliders( geometry );
 
-		int substeps = (int)ceilf( timeStep * 120.0f );
+		float clampedStep = timeStep < ( 1.0f / 15.0f ) ? timeStep : ( 1.0f / 15.0f );
+		int substeps = (int)ceilf( clampedStep * 120.0f );
 		substeps = substeps < 1 ? 1 : ( substeps > 8 ? 8 : substeps );
-		float h = timeStep / (float)substeps;
+		float h = clampedStep / (float)substeps;
 		for ( int s = 0; s < substeps; ++s )
 		{
 			Integrate( h );
@@ -624,6 +637,15 @@ public:
 			}
 			Collide( geometry );
 			m_time += h;
+		}
+
+		for ( int k = 0; k < kClothCount; ++k )
+		{
+			if ( !IsFiniteVec3( m_position[k] ) || !IsFiniteVec3( m_previous[k] ) )
+			{
+				Reset();
+				break;
+			}
 		}
 	}
 
@@ -868,9 +890,22 @@ private:
 			{
 				a = b3MulAdd( a, 1.0f / weight[k], accel[k] );
 			}
+			if ( !IsFiniteVec3( a ) )
+			{
+				a = gravity;
+			}
 			b3Vec3 displacement = b3MulSV( damping, b3Sub( m_position[k], m_previous[k] ) );
-			m_previous[k] = m_position[k];
-			m_position[k] = b3MulAdd( b3Add( m_position[k], displacement ), h * h, a );
+			b3Vec3 nextPos = b3MulAdd( b3Add( m_position[k], displacement ), h * h, a );
+			if ( !IsFiniteVec3( nextPos ) )
+			{
+				m_position[k] = m_rest[k];
+				m_previous[k] = m_rest[k];
+			}
+			else
+			{
+				m_previous[k] = m_position[k];
+				m_position[k] = nextPos;
+			}
 		}
 	}
 
@@ -1022,10 +1057,11 @@ public:
 
 	void Step( float dt, const b3vTurbulence* turbulence, const b3vGeometry* geometry )
 	{
-		if ( dt <= 0.0f )
+		if ( !isfinite( dt ) || dt <= 0.0f )
 		{
 			return;
 		}
+		dt = dt < ( 1.0f / 15.0f ) ? dt : ( 1.0f / 15.0f );
 
 		int lo[3] = { kSmokeNx, kSmokeNy, kSmokeNz };
 		int hi[3] = { -1, -1, -1 };
@@ -1188,30 +1224,39 @@ private:
 
 	float SampleField( const std::vector<float>& field, float gx, float gy, float gz ) const
 	{
-		float fx0 = floorf( gx );
-		float fy0 = floorf( gy );
-		float fz0 = floorf( gz );
-		int i0 = (int)fx0;
-		int j0 = (int)fy0;
-		int k0 = (int)fz0;
-		float fx = gx - fx0;
-		float fy = gy - fy0;
-		float fz = gz - fz0;
+		if ( !isfinite( gx ) || !isfinite( gy ) || !isfinite( gz ) )
+		{
+			return 0.0f;
+		}
+		float maxX = (float)( kSmokeNx - 1 );
+		float maxY = (float)( kSmokeNy - 1 );
+		float maxZ = (float)( kSmokeNz - 1 );
+		gx = gx < 0.0f ? 0.0f : ( gx > maxX ? maxX : gx );
+		gy = gy < 0.0f ? 0.0f : ( gy > maxY ? maxY : gy );
+		gz = gz < 0.0f ? 0.0f : ( gz > maxZ ? maxZ : gz );
+		int i0 = (int)floorf( gx );
+		int j0 = (int)floorf( gy );
+		int k0 = (int)floorf( gz );
+		int i1 = i0 + 1 < kSmokeNx ? i0 + 1 : kSmokeNx - 1;
+		int j1 = j0 + 1 < kSmokeNy ? j0 + 1 : kSmokeNy - 1;
+		int k1 = k0 + 1 < kSmokeNz ? k0 + 1 : kSmokeNz - 1;
+		float fx = gx - (float)i0;
+		float fy = gy - (float)j0;
+		float fz = gz - (float)k0;
+		int xs[2] = { i0, i1 };
+		int ys[2] = { j0, j1 };
+		int zs[2] = { k0, k1 };
+		float wx[2] = { 1.0f - fx, fx };
+		float wy[2] = { 1.0f - fy, fy };
+		float wz[2] = { 1.0f - fz, fz };
 		float sum = 0.0f;
 		for ( int corner = 0; corner < 8; ++corner )
 		{
 			int ox = corner & 1;
 			int oy = ( corner >> 1 ) & 1;
 			int oz = ( corner >> 2 ) & 1;
-			int i = i0 + ox;
-			int j = j0 + oy;
-			int k = k0 + oz;
-			if ( InRange( i, j, k ) == false )
-			{
-				continue;
-			}
-			float w = ( ox ? fx : 1.0f - fx ) * ( oy ? fy : 1.0f - fy ) * ( oz ? fz : 1.0f - fz );
-			sum += w * field[Index( i, j, k )];
+			float w = wx[ox] * wy[oy] * wz[oz];
+			sum += w * field[Index( xs[ox], ys[oy], zs[oz] )];
 		}
 		return sum;
 	}
