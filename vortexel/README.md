@@ -187,13 +187,13 @@ These are the live allocation sizes of the default definitions. `b3vCompute*Memo
 | Component | MiB | Bytes | Limit |
 |---|---|---|---|
 | Geometry | 38.38 MiB | 40,247,488 B | 65 MiB |
-| Turbulence | 10.06 MiB | 10,553,152 B | 15 MiB |
+| Turbulence | 10.83 MiB | 11,356,064 B | 15 MiB |
 | Thermal | 4.54 MiB | 4,760,000 B | 5 MiB |
-| Physics | 1.21 MiB | 1,266,656 B | 10 MiB |
-| **Combined core** (four modules) | **54.19 MiB** | **56,827,296 B** | below 100 MiB |
-| **Click-to-Go system** (four modules, bridge, system scratch) | **54.34 MiB** | **56,976,480 B** | below 100 MiB |
+| Physics | 1.41 MiB | 1,483,072 B | 10 MiB |
+| **Combined core** (four modules) | **55.17 MiB** | **57,846,624 B** | below 100 MiB |
+| **Click-to-Go system** (four modules, bridge, system scratch) | **55.31 MiB** | **57,995,808 B** | below 100 MiB |
 
-The Click-to-Go system adds 149,184 B for the facade object, the bridge, and the collider scratch. With `BOX3D_DOUBLE_PRECISION=ON`, some objects are slightly larger: Turbulence is 10,553,184 B, the combined core is 56,827,328 B, and the Click-to-Go system is 56,976,576 B.
+The Click-to-Go system adds 149,184 B for the facade object, the bridge, and the collider scratch. With `BOX3D_DOUBLE_PRECISION=ON`, some objects are slightly larger: Geometry is 40,247,520 B, Turbulence is 11,356,096 B, the combined core is 57,846,688 B, and the Click-to-Go system is 57,995,936 B.
 
 Where most of the memory goes:
 

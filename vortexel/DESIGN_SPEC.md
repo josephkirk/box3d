@@ -3748,13 +3748,17 @@ The pool dominates at 1044 bytes per block (SDF 512 + occlusion 512 + meta 16 + 
 | solidVelocity | `N * 12` | 1,572,864 |
 | cellFlags | `N` | 131,072 |
 | occlusion | `N` | 131,072 |
+| staticFlags | `N` | 131,072 |
+| staticBaseWeight | `N * 4` | 524,288 |
+| coarseFlags (`32 x 16 x 32`) | `N / 8` | 16,384 |
+| coarseRhs + coarsePressure (`32 x 16 x 32`) | `(N / 8) * 8` | 131,072 |
 | emitters | `1024 * 80` | 81,920 |
 | emitter remaining / generation / free list | `1024 * (4 + 2 + 4)` | 10,240 |
 | emitter bounds | `1024 * 24` | 24,576 |
 | emitter hash | `B 4096, E 16384, O 1024` | 102,404 |
 | indoor volumes + bounds | `256 * (48 + 24)` | 18,432 |
 | indoor hash | `B 1024, E 4096, O 256` | 25,604 |
-| **Total** | | **10,552,328 (10.06 MiB)** |
+| **Total** | | **11,355,144 (10.83 MiB)** |
 
 With `enableSimulation = false` only the last six rows (emitter and indoor arrays) are allocated (263,176 bytes). For general sizes the face rows are `((Nx + 1) Ny Nz + Nx (Ny + 1) Nz + Nx Ny (Nz + 1)) * 4` bytes each, which `b3vComputeTurbulenceMemory` uses.
 
@@ -3792,9 +3796,12 @@ Link building needs no extra arrays: the parallel pass writes node `i`'s sorted 
 | deltaV | `P * 12` | 120,000 |
 | deltaX | `P * 12` | 120,000 |
 | windCache | `P * 12` | 120,000 |
+| proxies (position + signed radius) | `P * 16` | 160,000 |
+| particleBucket | `P * 4` | 40,000 |
+| bucketHasAwake | `B 16384` | 16,384 |
 | particle hash | `B 16384, E P, O 1` | 171,080 |
 | shapes | `64 * 236` | 15,104 |
-| **Total** | | **1,266,184 (1.21 MiB)** |
+| **Total** | | **1,482,568 (1.41 MiB)** |
 
 At 112 bytes per particle, 10 MiB would hold about 92,000 particles.
 
@@ -3817,13 +3824,13 @@ The collider scratch exists only when a bridge exists (`worldId` non-null) and G
 | Module | Bytes | MiB | Limit |
 |---|---|---|---|
 | Geometry | 40,246,780 | 38.38 | 65 |
-| Turbulence | 10,552,328 | 10.06 | 15 |
+| Turbulence | 11,355,144 | 10.83 | 15 |
 | Thermal | 4,759,564 | 4.54 | 5 |
-| Physics | 1,266,184 | 1.21 | 10 |
+| Physics | 1,482,568 | 1.41 | 10 |
 | System + bridge | 147,792 | 0.14 | n/a |
-| **Total** | **56,972,648** | **54.33** | **< 100** |
+| **Total** | **57,991,848** | **55.31** | **< 100** |
 
-Live default `b3vGetByteCount()` deltas (arrays plus module objects), measured by `DefaultMemoryBudgetTest` in `vortexel_test_main.c`: Geometry 40,247,488; Turbulence 10,553,152; Thermal 4,760,000; Physics 1,266,656; total 56,827,296 bytes (54.19 MiB). With `BOX3D_DOUBLE_PRECISION` the Turbulence module object is 32 bytes larger (10,553,184; total 56,827,328). The byte count returns to 0 after all four are destroyed.
+Live default `b3vGetByteCount()` deltas (arrays plus module objects), measured by `DefaultMemoryBudgetTest` in `vortexel_test_main.c`: Geometry 40,247,488; Turbulence 11,356,064; Thermal 4,760,000; Physics 1,483,072; total 57,846,624 bytes (55.17 MiB). With `BOX3D_DOUBLE_PRECISION` Geometry is 40,247,520 and Turbulence is 11,356,096 (total 57,846,688). The byte count returns to 0 after all four are destroyed.
 
 The default configuration uses about 54% of the 100 MiB ceiling. Every limit is checked in `b3vSystem_Create` against `b3vComputeSystemMemory` before any allocation happens.
 
@@ -4096,7 +4103,7 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | T10 | Recentering | `uX`, `uY`, `uZ` values of copied faces are bit-identical at the same world positions after a shift; newly exposed faces equal the fallback wind component |
 | T11 | FallbackMode | simulation disabled: open-area sample equals `globalWind * fallbackAttenuation`; occluded point gives 0; blend continuity: samples 1 cm apart across the blend band differ by less than 0.05 m/s |
 | T12 | BufferView | dimensions, pointers and emitter CSR consistent with queries |
-| T13 | Memory | default `<= 15 MiB`, equals create delta (10,553,152 bytes); disabled simulation allocates only the emitter and indoor arrays |
+| T13 | Memory | default `<= 15 MiB`, equals create delta (11,356,064 bytes); disabled simulation allocates only the emitter and indoor arrays |
 | T14 | Determinism | serial vs shuffled tasks: checksums of `uX`, `uY`, `uZ`, `velocity` and `pressure` after 60 steps match |
 | T15 | HeaderIsolation | no thermal, physics or bridge marker after including `vortexel_turbulence.h` |
 | T18 | ThinGeometrySolid | floor plane `y = 0.125`: 256 solid cells, all in layer `y = 0`; thin wall `x = 0.625`: exactly 96 solid cells; 0.01 m pole: none |
@@ -4135,7 +4142,7 @@ Every suite ends by asserting `b3vGetByteCount() == 0` (no leaks).
 | P10 | DynamicCollider | moving box collider sweeps resting pebbles: they gain velocity along the sweep and wake up |
 | P11 | WakeUp | resting leaf with fallback wind 0 stays resting; with 6 m/s wind gains angular speed above 5 rad/s and loses RESTING; a resting rock under the same wind stays resting |
 | P12 | Lifetime | particles with lifetime 1 s are removed after 61 steps; removal keeps remaining particles intact |
-| P13 | Memory | 10,000 particles `<= 10 MiB`, equals create delta (1,266,656 bytes) |
+| P13 | Memory | 10,000 particles `<= 10 MiB`, equals create delta (1,483,072 bytes) |
 | P14 | Determinism | serial vs shuffled: particle buffer checksum equal after 300 steps |
 | P15 | RoundShapeBuilder | sphere and capsule type, vertices, radii, material and analytic inverse inertia; `AddShape` rejects wrong vertex counts |
 | P16 | RoundShapeDrop | sphere and tilted capsule dropped on the Geometry plane bounce, then rest at height `inRadius` with the capsule axis horizontal |

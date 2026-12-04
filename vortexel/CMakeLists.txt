@@ -7,6 +7,9 @@ option(BOX3D_VORTEXEL_SAMPLES "Add the Vortexel samples to the Box3D samples app
 set(BOX3D_VORTEXEL_SOURCE_FILES
 	src/vortexel_internal.h
 	src/vortexel_internal.c
+	src/vortexel_simd.h
+	src/vortexel_simd.c
+	src/vortexel_simd_avx2.c
 	src/vortexel_geometry.c
 	src/vortexel_geometry_raster.c
 	src/vortexel_turbulence.c
@@ -64,6 +67,18 @@ if(MSVC)
 	endif()
 elseif(MINGW OR APPLE OR UNIX)
 	target_compile_options(box3d_vortexel PRIVATE -Wall -Wextra -pedantic -Wmissing-prototypes)
+endif()
+
+if(NOT BOX3D_DISABLE_SIMD AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64|i[3-6]86|x86")
+	if(MSVC)
+		if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+			set_source_files_properties(src/vortexel_simd_avx2.c PROPERTIES COMPILE_OPTIONS "-mavx2")
+		else()
+			set_source_files_properties(src/vortexel_simd_avx2.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+		endif()
+	else()
+		set_source_files_properties(src/vortexel_simd_avx2.c PROPERTIES COMPILE_OPTIONS "-mavx2")
+	endif()
 endif()
 
 if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)

@@ -89,6 +89,7 @@ struct b3vGeometry
 	b3AABB* colliderBounds;
 	b3vSpatialHash colliderHash;
 	int32_t colliderCount;
+	uint64_t staticRevision;
 
 	b3vGeometryStats stats;
 };
@@ -326,6 +327,7 @@ b3vGeometry* b3vGeometry_Create( const b3vGeometryDef* def )
 
 	geometry->def = *def;
 	geometry->byteCount = byteCount;
+	geometry->staticRevision = 1;
 
 	b3vBlockGrid* grid = &geometry->grid;
 	grid->blockCapacity = def->blockCapacity;
@@ -612,6 +614,7 @@ static void ScrollWindow( b3vGeometry* geometry, b3Pos focus )
 	int32_t previous[3];
 	memcpy( previous, grid->windowMin, sizeof( previous ) );
 	memcpy( grid->windowMin, desired, sizeof( desired ) );
+	geometry->staticRevision += 1;
 	BulkEnqueue bulk = { previous, false, geometry->def.autoBuild };
 	VisitWindow( geometry, &bulk );
 }
@@ -791,6 +794,10 @@ void b3vGeometry_Step( b3vGeometry* geometry, b3Pos focus )
 	frame.maxDepth = geometry->def.maxSubdivDepth;
 	b3vBlockGrid_Rasterize( &geometry->grid, &frame, &geometry->def.taskSystem );
 	int32_t overflows = b3vBlockGrid_Commit( &geometry->grid, &frame );
+	if ( frame.regionCount > 0 )
+	{
+		geometry->staticRevision += 1;
+	}
 
 	if ( handoff >= 0 )
 	{
@@ -888,6 +895,7 @@ void b3vGeometry_Clear( b3vGeometry* geometry )
 	ResetBlocks( &geometry->grid );
 	ClearQueue( geometry );
 	geometry->active.active = 0;
+	geometry->staticRevision += 1;
 }
 
 void b3vGeometry_EnableAutoBuild( b3vGeometry* geometry, bool flag )
@@ -1991,4 +1999,9 @@ void b3vGeometry_Draw( const b3vGeometry* geometry, const b3vDebugDraw* draw )
 			DrawCollider( &state, geometry->colliders + i );
 		}
 	}
+}
+
+uint64_t b3vGeometry_GetStaticRevision( const b3vGeometry* geometry )
+{
+	return geometry != NULL ? geometry->staticRevision : 0;
 }

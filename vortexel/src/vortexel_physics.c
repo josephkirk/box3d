@@ -39,6 +39,14 @@
 
 #define B3V_PARTICLE_CONTACT_MASK ( B3V_PARTICLE_TERRAIN_CONTACT | B3V_PARTICLE_COLLIDER_CONTACT )
 
+typedef struct b3vPhysicsContactProxy
+{
+	float x;
+	float y;
+	float z;
+	float signedRadius;
+} b3vPhysicsContactProxy;
+
 struct b3vPhysics
 {
 	b3vPhysicsDef def;
@@ -49,6 +57,9 @@ struct b3vPhysics
 	b3Vec3* deltaV;
 	b3Vec3* deltaX;
 	b3Vec3* windCache;
+	b3vPhysicsContactProxy* proxies;
+	int32_t* particleBucket;
+	uint8_t* bucketHasAwake;
 	b3vParticleShape* shapes;
 	b3vSpatialHash hash;
 	int32_t particleCount;
@@ -183,6 +194,9 @@ int64_t b3vComputePhysicsMemory( const b3vPhysicsDef* def )
 	total += ArrayBytes( p, sizeof( float ) );
 	total += ArrayBytes( p, sizeof( uint32_t ) );
 	total += 3 * ArrayBytes( p, sizeof( b3Vec3 ) );
+	total += ArrayBytes( p, sizeof( b3vPhysicsContactProxy ) );
+	total += ArrayBytes( p, sizeof( int32_t ) );
+	total += ArrayBytes( def->particleBucketCount, sizeof( uint8_t ) );
 	total += ArrayBytes( def->shapeCapacity, sizeof( b3vParticleShape ) );
 	total += b3vSpatialHash_ComputeMemory( def->particleBucketCount, p, 1, 1 );
 	return total;
@@ -215,6 +229,9 @@ b3vPhysics* b3vPhysics_Create( const b3vPhysicsDef* def )
 	physics->deltaV = (b3Vec3*)b3vAllocZeroed( p * sizeof( b3Vec3 ) );
 	physics->deltaX = (b3Vec3*)b3vAllocZeroed( p * sizeof( b3Vec3 ) );
 	physics->windCache = (b3Vec3*)b3vAllocZeroed( p * sizeof( b3Vec3 ) );
+	physics->proxies = (b3vPhysicsContactProxy*)b3vAllocZeroed( p * sizeof( b3vPhysicsContactProxy ) );
+	physics->particleBucket = (int32_t*)b3vAllocZeroed( p * sizeof( int32_t ) );
+	physics->bucketHasAwake = (uint8_t*)b3vAllocZeroed( (size_t)def->particleBucketCount * sizeof( uint8_t ) );
 	physics->shapes = (b3vParticleShape*)b3vAllocZeroed( (size_t)def->shapeCapacity * sizeof( b3vParticleShape ) );
 
 	// The cell size is replaced before every build.
@@ -222,7 +239,9 @@ b3vPhysics* b3vPhysics_Create( const b3vPhysicsDef* def )
 		b3vSpatialHash_Create( &physics->hash, 1.0f, def->particleBucketCount, def->particleCapacity, 1, 1 );
 
 	if ( physics->particles == NULL || physics->lifetimes == NULL || physics->tags == NULL || physics->deltaV == NULL ||
-		 physics->deltaX == NULL || physics->windCache == NULL || physics->shapes == NULL || hashCreated == false )
+		 physics->deltaX == NULL || physics->windCache == NULL || physics->proxies == NULL ||
+		 physics->particleBucket == NULL || physics->bucketHasAwake == NULL || physics->shapes == NULL ||
+		 hashCreated == false )
 	{
 		b3vPhysics_Destroy( physics );
 		return NULL;
@@ -245,6 +264,9 @@ void b3vPhysics_Destroy( b3vPhysics* physics )
 	b3vFree( physics->deltaV, p * sizeof( b3Vec3 ) );
 	b3vFree( physics->deltaX, p * sizeof( b3Vec3 ) );
 	b3vFree( physics->windCache, p * sizeof( b3Vec3 ) );
+	b3vFree( physics->proxies, p * sizeof( b3vPhysicsContactProxy ) );
+	b3vFree( physics->particleBucket, p * sizeof( int32_t ) );
+	b3vFree( physics->bucketHasAwake, (size_t)physics->def.particleBucketCount * sizeof( uint8_t ) );
 	b3vFree( physics->shapes, (size_t)physics->def.shapeCapacity * sizeof( b3vParticleShape ) );
 	b3vSpatialHash_Destroy( &physics->hash );
 	b3vFree( physics, sizeof( b3vPhysics ) );
@@ -902,19 +924,75 @@ static void IntegrateTask( int32_t startIndex, int32_t endIndex, int32_t workerI
 	}
 }
 
+static float PackSignedRadius( float radius, bool resting )
+{
+	uint32_t bits = 0u;
+	memcpy( &bits, &radius, sizeof( bits ) );
+	if ( resting )
+	{
+		bits |= 0x80000000u;
+	}
+	else
+	{
+		bits &= 0x7FFFFFFFu;
+	}
+	float out = 0.0f;
+	memcpy( &out, &bits, sizeof( out ) );
+	return out;
+}
+
+static bool IsSignedNegative( float value )
+{
+	uint32_t bits = 0u;
+	memcpy( &bits, &value, sizeof( bits ) );
+	return ( bits & 0x80000000u ) != 0u;
+}
+
+static void PrepareHashTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex, void* taskContext )
+{
+	B3V_UNUSED( workerIndex );
+	const StepContext* context = (const StepContext*)taskContext;
+	b3vPhysics* physics = context->physics;
+	const b3vParticle* particles = physics->particles;
+	const b3vParticleShape* shapes = physics->shapes;
+	const b3vSpatialHash* hash = &physics->hash;
+	b3vPhysicsContactProxy* proxies = physics->proxies;
+	int32_t* particleBucket = physics->particleBucket;
+
+	for ( int32_t i = startIndex; i < endIndex; ++i )
+	{
+		const b3vParticle* particle = particles + i;
+		bool skip = ( particle->flags & B3V_PARTICLE_NO_PARTICLE_COLLISION ) != 0;
+		float radius = shapes[particle->shapeIndex].inRadius * particle->scale;
+		proxies[i].x = particle->position.x;
+		proxies[i].y = particle->position.y;
+		proxies[i].z = particle->position.z;
+		proxies[i].signedRadius = PackSignedRadius( radius, ( particle->flags & B3V_PARTICLE_RESTING ) != 0 );
+		particleBucket[i] = skip ? -1 : b3vSpatialHash_BucketOf( hash, particle->position );
+	}
+}
+
 // Keeps the smallest overlapping neighbor indices above afterIndex in ascending order.
 static int32_t CollectOverlaps( const b3vPhysics* physics, int32_t index, const int32_t* buckets, int32_t bucketCount,
 								int32_t afterIndex, int32_t* overlaps )
 {
 	const b3vSpatialHash* hash = &physics->hash;
-	const b3vParticle* particle = physics->particles + index;
-	float radius = physics->shapes[particle->shapeIndex].inRadius * particle->scale;
+	const b3vPhysicsContactProxy selfProxy = physics->proxies[index];
+	float radius = fabsf( selfProxy.signedRadius );
+	bool selfResting = IsSignedNegative( selfProxy.signedRadius );
+	const b3vPhysicsContactProxy* proxies = physics->proxies;
+	const uint8_t* bucketHasAwake = physics->bucketHasAwake;
 	int32_t count = 0;
 
 	for ( int32_t b = 0; b < bucketCount; ++b )
 	{
-		int32_t end = hash->bucketStart[buckets[b] + 1];
-		for ( int32_t e = hash->bucketStart[buckets[b]]; e < end; ++e )
+		int32_t bucket = buckets[b];
+		if ( selfResting && bucketHasAwake[bucket] == 0u )
+		{
+			continue;
+		}
+		int32_t end = hash->bucketStart[bucket + 1];
+		for ( int32_t e = hash->bucketStart[bucket]; e < end; ++e )
 		{
 			int32_t j = hash->entries[e];
 			if ( j == index || j <= afterIndex || ( count == B3V_PHYSICS_OVERLAP_BATCH && j > overlaps[count - 1] ) )
@@ -922,20 +1000,17 @@ static int32_t CollectOverlaps( const b3vPhysics* physics, int32_t index, const 
 				continue;
 			}
 
-			const b3vParticle* other = physics->particles + j;
-			if ( ( other->flags & B3V_PARTICLE_NO_PARTICLE_COLLISION ) != 0 )
+			const b3vPhysicsContactProxy other = proxies[j];
+			if ( selfResting && IsSignedNegative( other.signedRadius ) )
 			{
 				continue;
 			}
 
-			// Two resting particles ignore each other, so a resting pile does not creep into the terrain.
-			if ( ( particle->flags & other->flags & B3V_PARTICLE_RESTING ) != 0 )
-			{
-				continue;
-			}
-
-			float sum = radius + physics->shapes[other->shapeIndex].inRadius * other->scale;
-			if ( !( b3DistanceSquared( particle->position, other->position ) < sum * sum ) )
+			float sum = radius + fabsf( other.signedRadius );
+			float dx = selfProxy.x - other.x;
+			float dy = selfProxy.y - other.y;
+			float dz = selfProxy.z - other.z;
+			if ( !( dx * dx + dy * dy + dz * dz < sum * sum ) )
 			{
 				continue;
 			}
@@ -965,13 +1040,32 @@ static void GatherParticleContacts( b3vPhysics* physics, int32_t index )
 
 	if ( ( particle->flags & B3V_PARTICLE_NO_PARTICLE_COLLISION ) == 0 )
 	{
-		float radius = physics->shapes[particle->shapeIndex].inRadius * particle->scale;
+		b3vPhysicsContactProxy selfProxy = physics->proxies[index];
+		float radius = fabsf( selfProxy.signedRadius );
 		float reach = radius + 0.5f * physics->hash.cellSize;
 		b3Vec3 extent = { reach, reach, reach };
 		b3AABB box = { b3Sub( particle->position, extent ), b3Add( particle->position, extent ) };
 
 		int32_t buckets[B3V_PHYSICS_NEIGHBOR_BUCKETS];
 		int32_t bucketCount = b3vSpatialHash_CollectBuckets( &physics->hash, box, buckets, B3V_PHYSICS_NEIGHBOR_BUCKETS );
+		if ( IsSignedNegative( selfProxy.signedRadius ) )
+		{
+			bool anyAwake = false;
+			for ( int32_t b = 0; b < bucketCount; ++b )
+			{
+				if ( physics->bucketHasAwake[buckets[b]] != 0u )
+				{
+					anyAwake = true;
+					break;
+				}
+			}
+			if ( anyAwake == false )
+			{
+				physics->deltaV[index] = dv;
+				physics->deltaX[index] = dx;
+				return;
+			}
+		}
 
 		int32_t overlaps[B3V_PHYSICS_OVERLAP_BATCH];
 		int32_t afterIndex = -1;
@@ -983,7 +1077,7 @@ static void GatherParticleContacts( b3vPhysics* physics, int32_t index )
 			{
 				int32_t j = overlaps[k];
 				const b3vParticle* other = physics->particles + j;
-				float sum = radius + physics->shapes[other->shapeIndex].inRadius * other->scale;
+				float sum = radius + fabsf( physics->proxies[j].signedRadius );
 				b3Vec3 d = b3Sub( particle->position, other->position );
 				float distance = b3Length( d );
 				b3Vec3 n;
@@ -1031,6 +1125,8 @@ static void ApplyTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex
 	B3V_UNUSED( workerIndex );
 	const StepContext* context = (const StepContext*)taskContext;
 	b3vPhysics* physics = context->physics;
+	float wakeImpSq = physics->def.wakeImpulseThreshold * physics->def.wakeImpulseThreshold;
+	float wakeCorrSq = B3V_PHYSICS_WAKE_CORRECTION * B3V_PHYSICS_WAKE_CORRECTION;
 
 	for ( int32_t i = startIndex; i < endIndex; ++i )
 	{
@@ -1040,8 +1136,8 @@ static void ApplyTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex
 		if ( ( particle->flags & B3V_PARTICLE_RESTING ) != 0 )
 		{
 			// Smaller pushes are absorbed whole, because a resting particle has no terrain contact to undo them.
-			if ( !( b3Length( physics->deltaV[i] ) > physics->def.wakeImpulseThreshold ||
-					b3Length( physics->deltaX[i] ) > B3V_PHYSICS_WAKE_CORRECTION ) )
+			if ( !( b3LengthSquared( physics->deltaV[i] ) > wakeImpSq ||
+					b3LengthSquared( physics->deltaX[i] ) > wakeCorrSq ) )
 			{
 				continue;
 			}
@@ -1076,7 +1172,60 @@ static void SolveParticleContacts( StepContext* context )
 
 	physics->hash.cellSize = cellSize;
 	physics->hash.inverseCellSize = 1.0f / cellSize;
-	b3vSpatialHash_BuildPoints( &physics->hash, &physics->particles[0].position, (int32_t)sizeof( b3vParticle ), count );
+
+	b3vRunParallelFor( &physics->def.taskSystem, PrepareHashTask, count, B3V_PHYSICS_MIN_RANGE, context );
+
+	b3vSpatialHash* hash = &physics->hash;
+	memset( hash->bucketStart, 0, (size_t)( hash->bucketCount + 1 ) * sizeof( int32_t ) );
+	memset( physics->bucketHasAwake, 0, (size_t)hash->bucketCount * sizeof( uint8_t ) );
+	hash->entryCount = 0;
+	hash->overflowCount = 0;
+	hash->droppedCount = 0;
+
+	int32_t hashed = b3vMinInt( count, hash->entryCapacity );
+	for ( int32_t i = hashed; i < count; ++i )
+	{
+		if ( hash->overflowCount < hash->overflowCapacity )
+		{
+			hash->overflow[hash->overflowCount++] = i;
+		}
+		else
+		{
+			hash->droppedCount += 1;
+		}
+	}
+
+	int32_t inserted = 0;
+	for ( int32_t i = 0; i < hashed; ++i )
+	{
+		int32_t bucket = physics->particleBucket[i];
+		if ( bucket >= 0 )
+		{
+			hash->bucketStart[bucket + 1] += 1;
+			if ( !IsSignedNegative( physics->proxies[i].signedRadius ) )
+			{
+				physics->bucketHasAwake[bucket] = 1u;
+			}
+			inserted += 1;
+		}
+	}
+
+	for ( int32_t b = 0; b < hash->bucketCount; ++b )
+	{
+		hash->bucketStart[b + 1] += hash->bucketStart[b];
+		hash->bucketCursor[b] = hash->bucketStart[b];
+	}
+
+	for ( int32_t i = 0; i < hashed; ++i )
+	{
+		int32_t bucket = physics->particleBucket[i];
+		if ( bucket >= 0 )
+		{
+			hash->entries[hash->bucketCursor[bucket]++] = i;
+		}
+	}
+
+	hash->entryCount = inserted;
 
 	b3vRunParallelFor( &physics->def.taskSystem, GatherTask, count, B3V_PHYSICS_MIN_RANGE, context );
 	b3vRunParallelFor( &physics->def.taskSystem, ApplyTask, count, B3V_PHYSICS_MIN_RANGE, context );
@@ -1088,13 +1237,15 @@ static void RestTask( int32_t startIndex, int32_t endIndex, int32_t workerIndex,
 	const StepContext* context = (const StepContext*)taskContext;
 	b3vPhysics* physics = context->physics;
 	const b3vPhysicsDef* def = &physics->def;
+	float sleepLinSq = def->sleepLinearSpeed * def->sleepLinearSpeed;
+	float sleepAngSq = def->sleepAngularSpeed * def->sleepAngularSpeed;
 
 	for ( int32_t i = startIndex; i < endIndex; ++i )
 	{
 		b3vParticle* particle = physics->particles + i;
 		bool touching = ( particle->flags & B3V_PARTICLE_CONTACT_MASK ) != 0;
-		bool slow = b3Length( particle->linearVelocity ) < def->sleepLinearSpeed &&
-					b3Length( particle->angularVelocity ) < def->sleepAngularSpeed;
+		bool slow = b3LengthSquared( particle->linearVelocity ) < sleepLinSq &&
+					b3LengthSquared( particle->angularVelocity ) < sleepAngSq;
 
 		if ( touching && slow )
 		{

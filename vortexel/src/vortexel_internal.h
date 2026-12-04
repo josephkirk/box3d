@@ -191,3 +191,4 @@ int32_t b3vBridge_GetMaxMeshBvhTop( const struct b3vBridge* bridge );
 struct b3vGeometry;
 int32_t b3vGeometry_TestCellOcclusion( const struct b3vGeometry* geometry, int32_t baseX, int32_t baseY, int32_t baseZ,
 									   int32_t k, float solidThreshold, bool* outBlocked );
+uint64_t b3vGeometry_GetStaticRevision( const struct b3vGeometry* geometry );

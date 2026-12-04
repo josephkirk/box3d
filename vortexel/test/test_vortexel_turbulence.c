@@ -1470,9 +1470,10 @@ static int MemoryTest( void )
 
 	// The difference between both modes is exactly the grid arrays.
 	int64_t cells = 64 * 32 * 64;
+	int64_t coarseCells = 32 * 16 * 32;
 	int64_t grid = 2 * b3vAlignedSize( 65 * 32 * 64 * 4 ) + 2 * b3vAlignedSize( 64 * 33 * 64 * 4 ) +
-				   2 * b3vAlignedSize( 64 * 32 * 65 * 4 ) + 3 * b3vAlignedSize( cells * 12 ) + 4 * b3vAlignedSize( cells * 4 ) +
-				   2 * b3vAlignedSize( cells );
+				   2 * b3vAlignedSize( 64 * 32 * 65 * 4 ) + 3 * b3vAlignedSize( cells * 12 ) + 5 * b3vAlignedSize( cells * 4 ) +
+				   3 * b3vAlignedSize( cells ) + 2 * b3vAlignedSize( coarseCells * 4 ) + b3vAlignedSize( coarseCells );
 	VENSURE( full - analytic == grid );
 	VENSURE( analytic < B3V_MIB / 2 );
 
