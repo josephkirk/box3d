@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <float.h>
 #include <imgui.h>
 #include <math.h>
 #include <mutex>
@@ -475,6 +476,780 @@ private:
 	int m_workerCount = 1;
 	uint64_t m_generation = 0;
 	bool m_quit = false;
+};
+
+constexpr int kClothCols = 10;
+constexpr int kClothRows = 7;
+constexpr int kClothCount = kClothCols * kClothRows;
+constexpr int kClothIterations = 4;
+constexpr int kClothMaxColliders = 24;
+constexpr float kClothThickness = 0.07f;
+
+enum SampleClothPin
+{
+	kClothPinHoist = 0,
+	kClothPinTop = 1,
+};
+
+struct SampleClothDef
+{
+	b3Vec3 top = { 0.0f, 3.0f, 0.0f };
+	b3Vec3 fly = { 1.0f, 0.0f, 0.0f };
+	float width = 3.0f;
+	float height = 2.0f;
+	float taper = 0.0f;
+	float supportY = 0.0f;
+	int pin = kClothPinHoist;
+	uint32_t primary = 0xB0102Au;
+	uint32_t secondary = 0xF2B21Bu;
+	uint32_t trim = 0x1C2A6Bu;
+};
+
+struct SampleClothLink
+{
+	int a;
+	int b;
+	float rest;
+};
+
+static void DrawRod( b3Pos a, b3Pos b, float radius, Vec4 color )
+{
+	b3Vec3 axis = b3SubPos( b, a );
+	float length = b3Length( axis );
+	if ( length < 1.0e-4f )
+	{
+		return;
+	}
+
+	b3Vec3 direction = b3MulSV( 1.0f / length, axis );
+	b3Quat rotation = b3Dot( direction, b3Vec3_axisX ) < -0.999f
+						  ? b3MakeQuatFromAxisAngle( b3Vec3_axisY, B3_PI )
+						  : b3ComputeQuatBetweenUnitVectors( b3Vec3_axisX, direction );
+	b3WorldTransform transform = { b3OffsetPos( a, b3MulSV( 0.5f, axis ) ), rotation };
+	DrawCapsuleEx( transform, 0.5f * length, radius, color, 0.3f, 0.55f, TRANSPARENT_SHADOW_FULL );
+}
+
+class SampleCloth
+{
+public:
+	void Init( const SampleClothDef& def )
+	{
+		m_def = def;
+		b3Vec3 fly = { def.fly.x, 0.0f, def.fly.z };
+		m_fly = b3LengthSquared( fly ) > 1.0e-6f ? b3Normalize( fly ) : b3Vec3_axisX;
+		float dx = def.width / (float)( kClothCols - 1 );
+		for ( int j = 0; j < kClothRows; ++j )
+		{
+			for ( int i = 0; i < kClothCols; ++i )
+			{
+				float u = (float)i / (float)( kClothCols - 1 );
+				float columnHeight = def.height * ( 1.0f - def.taper * u );
+				float columnTop = def.top.y - 0.5f * ( def.height - columnHeight );
+				b3Vec3 p = b3MulAdd( def.top, dx * (float)i, m_fly );
+				p.y = columnTop - columnHeight * (float)j / (float)( kClothRows - 1 );
+				int k = j * kClothCols + i;
+				m_rest[k] = p;
+				bool pinned = def.pin == kClothPinHoist ? i == 0 : j == 0;
+				m_invMass[k] = pinned ? 0.0f : 1.0f;
+			}
+		}
+
+		m_links.clear();
+		for ( int j = 0; j < kClothRows; ++j )
+		{
+			for ( int i = 0; i < kClothCols; ++i )
+			{
+				int k = j * kClothCols + i;
+				if ( i + 1 < kClothCols )
+				{
+					AddLink( k, k + 1 );
+				}
+				if ( j + 1 < kClothRows )
+				{
+					AddLink( k, k + kClothCols );
+				}
+				if ( i + 1 < kClothCols && j + 1 < kClothRows )
+				{
+					AddLink( k, k + kClothCols + 1 );
+					AddLink( k + 1, k + kClothCols );
+				}
+			}
+		}
+		Reset();
+	}
+
+	void Reset()
+	{
+		for ( int k = 0; k < kClothCount; ++k )
+		{
+			m_position[k] = m_rest[k];
+			m_previous[k] = m_rest[k];
+			m_wind[k] = b3Vec3_zero;
+		}
+		m_time = 0.0f;
+		m_colliderCount = 0;
+		m_colliders = nullptr;
+	}
+
+	void Step( float timeStep, const b3vTurbulence* turbulence, const b3vGeometry* geometry )
+	{
+		if ( timeStep <= 0.0f )
+		{
+			return;
+		}
+
+		if ( turbulence != nullptr )
+		{
+			b3vTurbulence_SampleWindBatch( turbulence, m_position, m_wind, kClothCount );
+		}
+		else
+		{
+			for ( int k = 0; k < kClothCount; ++k )
+			{
+				m_wind[k] = b3Vec3_zero;
+			}
+		}
+
+		GatherColliders( geometry );
+
+		int substeps = (int)ceilf( timeStep * 120.0f );
+		substeps = substeps < 1 ? 1 : ( substeps > 8 ? 8 : substeps );
+		float h = timeStep / (float)substeps;
+		for ( int s = 0; s < substeps; ++s )
+		{
+			Integrate( h );
+			for ( int iteration = 0; iteration < kClothIterations; ++iteration )
+			{
+				SolveLinks();
+			}
+			Collide( geometry );
+			m_time += h;
+		}
+	}
+
+	void Render( b3Pos anchor ) const
+	{
+		Vec4 primary = HexToColor( m_def.primary );
+		Vec4 secondary = HexToColor( m_def.secondary );
+		Vec4 trim = HexToColor( m_def.trim );
+		Vec4 wood = HexToColor( 0x5A4632u );
+		Vec4 brass = HexToColor( 0xD8B24Au );
+
+		if ( m_def.pin == kClothPinHoist )
+		{
+			b3Vec3 hoist = m_rest[0];
+			b3Pos top = b3vToWorld( anchor, { hoist.x, hoist.y + 0.3f, hoist.z } );
+			b3Pos base = b3vToWorld( anchor, { hoist.x, m_def.supportY, hoist.z } );
+			DrawRod( base, top, 0.06f, wood );
+			DrawSphereEx( { top, b3Quat_identity }, 0.1f, brass, 0.9f, 0.3f, TRANSPARENT_SHADOW_FULL );
+		}
+		else
+		{
+			b3Vec3 left = b3MulSub( m_rest[0], 0.2f, m_fly );
+			b3Vec3 right = b3MulAdd( m_rest[kClothCols - 1], 0.2f, m_fly );
+			left.y += 0.04f;
+			right.y += 0.04f;
+			DrawRod( b3vToWorld( anchor, left ), b3vToWorld( anchor, right ), 0.045f, wood );
+			b3Vec3 ends[2] = { left, right };
+			for ( b3Vec3 end : ends )
+			{
+				b3Pos support = b3vToWorld( anchor, { end.x, m_def.supportY, end.z } );
+				if ( m_def.supportY < end.y )
+				{
+					b3Pos cap = b3vToWorld( anchor, { end.x, end.y + 0.25f, end.z } );
+					DrawRod( support, cap, 0.08f, wood );
+					DrawSphereEx( { cap, b3Quat_identity }, 0.11f, brass, 0.9f, 0.3f, TRANSPARENT_SHADOW_FULL );
+				}
+				else
+				{
+					DrawLineEx( b3vToWorld( anchor, end ), support, wood, 0.02f, OVERLAY_THICKNESS_WORLD,
+								OVERLAY_OCCLUSION_HIDE );
+				}
+			}
+		}
+
+		for ( int j = 0; j < kClothRows - 1; ++j )
+		{
+			for ( int i = 0; i < kClothCols - 1; ++i )
+			{
+				int k00 = j * kClothCols + i;
+				int k10 = k00 + 1;
+				int k01 = k00 + kClothCols;
+				int k11 = k01 + 1;
+				b3Vec3 across = b3MulSV( 0.5f, b3Add( b3Sub( m_position[k10], m_position[k00] ),
+													  b3Sub( m_position[k11], m_position[k01] ) ) );
+				b3Vec3 down = b3MulSV( 0.5f, b3Add( b3Sub( m_position[k01], m_position[k00] ),
+													b3Sub( m_position[k11], m_position[k10] ) ) );
+				float acrossLength = b3Length( across );
+				if ( acrossLength < 1.0e-4f )
+				{
+					continue;
+				}
+
+				b3Vec3 ex = b3MulSV( 1.0f / acrossLength, across );
+				b3Vec3 normal = b3Cross( ex, down );
+				float normalLength = b3Length( normal );
+				if ( normalLength < 1.0e-5f )
+				{
+					continue;
+				}
+
+				b3Vec3 ey = b3MulSV( 1.0f / normalLength, normal );
+				b3Vec3 ez = b3Cross( ex, ey );
+				float downLength = fabsf( b3Dot( down, ez ) );
+				b3Matrix3 basis = { ex, ey, ez };
+				b3Quat rotation = b3MakeQuatFromMatrix( &basis );
+				b3Vec3 center = b3MulSV( 0.25f, b3Add( b3Add( m_position[k00], m_position[k10] ),
+													   b3Add( m_position[k01], m_position[k11] ) ) );
+
+				int band = ( j * 3 ) / ( kClothRows - 1 );
+				Vec4 color = band == 1 ? secondary : primary;
+				bool heading = m_def.pin == kClothPinHoist ? i == 0 : j == 0;
+				if ( heading )
+				{
+					color = trim;
+				}
+
+				b3WorldTransform transform = { b3vToWorld( anchor, center ), rotation };
+				b3Vec3 scale = { 1.06f * acrossLength, 0.035f, 1.06f * downLength };
+				DrawCubeEx( transform, scale, color, 0.0f, 0.85f, TRANSPARENT_SHADOW_FULL );
+			}
+		}
+
+		for ( int i = 0; i + 1 < kClothCols; ++i )
+		{
+			int top = i;
+			int bottom = ( kClothRows - 1 ) * kClothCols + i;
+			DrawEdge( anchor, top, top + 1, trim );
+			DrawEdge( anchor, bottom, bottom + 1, trim );
+		}
+		for ( int j = 0; j + 1 < kClothRows; ++j )
+		{
+			int hoist = j * kClothCols;
+			int fly = hoist + kClothCols - 1;
+			DrawEdge( anchor, hoist, hoist + kClothCols, trim );
+			DrawEdge( anchor, fly, fly + kClothCols, trim );
+		}
+	}
+
+private:
+	void AddLink( int a, int b )
+	{
+		SampleClothLink link = { a, b, b3Length( b3Sub( m_rest[b], m_rest[a] ) ) };
+		m_links.push_back( link );
+	}
+
+	void DrawEdge( b3Pos anchor, int a, int b, Vec4 color ) const
+	{
+		DrawLineEx( b3vToWorld( anchor, m_position[a] ), b3vToWorld( anchor, m_position[b] ), color, 0.03f,
+					OVERLAY_THICKNESS_WORLD, OVERLAY_OCCLUSION_HIDE );
+	}
+
+	void GatherColliders( const b3vGeometry* geometry )
+	{
+		m_colliderCount = 0;
+		m_colliders = nullptr;
+		if ( geometry == nullptr )
+		{
+			return;
+		}
+
+		int32_t total = 0;
+		const b3vDynamicCollider* colliders = b3vGeometry_GetColliders( geometry, &total );
+		if ( colliders == nullptr || total <= 0 )
+		{
+			return;
+		}
+
+		b3Vec3 lower = m_position[0];
+		b3Vec3 upper = m_position[0];
+		for ( int k = 1; k < kClothCount; ++k )
+		{
+			lower = b3Min( lower, m_position[k] );
+			upper = b3Max( upper, m_position[k] );
+		}
+		b3Vec3 margin = { 0.5f, 0.5f, 0.5f };
+		b3AABB bounds = { b3Sub( lower, margin ), b3Add( upper, margin ) };
+
+		int32_t found = b3vGeometry_QueryCollidersInAABB( geometry, bounds, m_colliderIndices, kClothMaxColliders );
+		found = found < kClothMaxColliders ? found : kClothMaxColliders;
+		int count = 0;
+		for ( int32_t n = 0; n < found; ++n )
+		{
+			int32_t index = m_colliderIndices[n];
+			if ( index >= 0 && index < total )
+			{
+				m_colliderIndices[count] = index;
+				count += 1;
+			}
+		}
+		m_colliderCount = count;
+		m_colliders = colliders;
+	}
+
+	void ApplyTriangle( int a, int b, int c, int column, int row, float invH, b3Vec3* accel, float* weight ) const
+	{
+		b3Vec3 pa = m_position[a];
+		b3Vec3 pb = m_position[b];
+		b3Vec3 pc = m_position[c];
+		b3Vec3 cross = b3Cross( b3Sub( pb, pa ), b3Sub( pc, pa ) );
+		float twiceArea = b3Length( cross );
+		if ( twiceArea < 1.0e-6f )
+		{
+			return;
+		}
+
+		b3Vec3 normal = b3MulSV( 1.0f / twiceArea, cross );
+		b3Vec3 travel = b3Add( b3Add( b3Sub( pa, m_previous[a] ), b3Sub( pb, m_previous[b] ) ), b3Sub( pc, m_previous[c] ) );
+		b3Vec3 velocity = b3MulSV( invH / 3.0f, travel );
+		b3Vec3 wind = b3MulSV( 1.0f / 3.0f, b3Add( b3Add( m_wind[a], m_wind[b] ), m_wind[c] ) );
+		b3Vec3 relative = b3Sub( wind, velocity );
+		float normalSpeed = b3Dot( relative, normal );
+		float gain = 4.0f + 0.5f * fabsf( normalSpeed );
+		float maxGain = 0.9f * invH;
+		gain = gain < maxGain ? gain : maxGain;
+
+		b3Vec3 tangent = b3MulSub( relative, normalSpeed, normal );
+		float tangentSpeed = b3Length( tangent );
+		bool hoist = m_def.pin == kClothPinHoist;
+		float along = hoist ? (float)column : (float)row;
+		float across = hoist ? (float)row : (float)column;
+		float span = hoist ? (float)( kClothCols - 1 ) : (float)( kClothRows - 1 );
+		float u = ( along + 0.5f ) / span;
+		float wave = sinf( 2.6f * along + 1.3f * across - m_time * ( 5.0f + 0.8f * tangentSpeed ) );
+		float flutter = 0.9f * tangentSpeed * u * wave;
+		b3Vec3 force = b3Add( b3MulSV( gain * normalSpeed + flutter, normal ), b3MulSV( 0.15f, tangent ) );
+
+		int corners[3] = { a, b, c };
+		for ( int corner : corners )
+		{
+			accel[corner] = b3Add( accel[corner], force );
+			weight[corner] += 1.0f;
+		}
+	}
+
+	void Integrate( float h )
+	{
+		b3Vec3 accel[kClothCount];
+		float weight[kClothCount];
+		for ( int k = 0; k < kClothCount; ++k )
+		{
+			accel[k] = b3Vec3_zero;
+			weight[k] = 0.0f;
+		}
+
+		float invH = 1.0f / h;
+		for ( int j = 0; j < kClothRows - 1; ++j )
+		{
+			for ( int i = 0; i < kClothCols - 1; ++i )
+			{
+				int k00 = j * kClothCols + i;
+				int k10 = k00 + 1;
+				int k01 = k00 + kClothCols;
+				int k11 = k01 + 1;
+				ApplyTriangle( k00, k10, k01, i, j, invH, accel, weight );
+				ApplyTriangle( k10, k11, k01, i, j, invH, accel, weight );
+			}
+		}
+
+		float loss = 0.6f * h < 0.5f ? 0.6f * h : 0.5f;
+		float damping = 1.0f - loss;
+		b3Vec3 gravity = { 0.0f, -9.8f, 0.0f };
+		for ( int k = 0; k < kClothCount; ++k )
+		{
+			if ( m_invMass[k] == 0.0f )
+			{
+				m_previous[k] = m_position[k];
+				continue;
+			}
+
+			b3Vec3 a = gravity;
+			if ( weight[k] > 0.0f )
+			{
+				a = b3MulAdd( a, 1.0f / weight[k], accel[k] );
+			}
+			b3Vec3 displacement = b3MulSV( damping, b3Sub( m_position[k], m_previous[k] ) );
+			m_previous[k] = m_position[k];
+			m_position[k] = b3MulAdd( b3Add( m_position[k], displacement ), h * h, a );
+		}
+	}
+
+	void SolveLinks()
+	{
+		for ( const SampleClothLink& link : m_links )
+		{
+			float wa = m_invMass[link.a];
+			float wb = m_invMass[link.b];
+			float w = wa + wb;
+			if ( w <= 0.0f )
+			{
+				continue;
+			}
+
+			b3Vec3 delta = b3Sub( m_position[link.b], m_position[link.a] );
+			float length = b3Length( delta );
+			if ( length < 1.0e-6f )
+			{
+				continue;
+			}
+
+			float correction = ( length - link.rest ) / ( length * w );
+			m_position[link.a] = b3MulAdd( m_position[link.a], correction * wa, delta );
+			m_position[link.b] = b3MulSub( m_position[link.b], correction * wb, delta );
+		}
+	}
+
+	void Collide( const b3vGeometry* geometry )
+	{
+		for ( int k = 0; k < kClothCount; ++k )
+		{
+			if ( m_invMass[k] == 0.0f )
+			{
+				continue;
+			}
+
+			b3Vec3 p = m_position[k];
+			if ( geometry != nullptr )
+			{
+				float distance = b3vGeometry_SampleSdf( geometry, p );
+				if ( distance < kClothThickness )
+				{
+					const float e = 0.12f;
+					b3Vec3 gradient = {
+						b3vGeometry_SampleSdf( geometry, { p.x + e, p.y, p.z } ) -
+							b3vGeometry_SampleSdf( geometry, { p.x - e, p.y, p.z } ),
+						b3vGeometry_SampleSdf( geometry, { p.x, p.y + e, p.z } ) -
+							b3vGeometry_SampleSdf( geometry, { p.x, p.y - e, p.z } ),
+						b3vGeometry_SampleSdf( geometry, { p.x, p.y, p.z + e } ) -
+							b3vGeometry_SampleSdf( geometry, { p.x, p.y, p.z - e } ) };
+					float length = b3Length( gradient );
+					if ( length > 1.0e-5f )
+					{
+						p = b3MulAdd( p, ( kClothThickness - distance ) / length, gradient );
+					}
+				}
+			}
+
+			for ( int n = 0; n < m_colliderCount; ++n )
+			{
+				b3Vec3 normal = b3Vec3_zero;
+				float distance = b3vColliderSignedDistance( &m_colliders[m_colliderIndices[n]], p, &normal );
+				if ( distance < kClothThickness && b3LengthSquared( normal ) > 0.5f )
+				{
+					p = b3MulAdd( p, kClothThickness - distance, normal );
+				}
+			}
+			m_position[k] = p;
+		}
+	}
+
+	SampleClothDef m_def;
+	b3Vec3 m_fly = b3Vec3_axisX;
+	b3Vec3 m_rest[kClothCount] = {};
+	b3Vec3 m_position[kClothCount] = {};
+	b3Vec3 m_previous[kClothCount] = {};
+	b3Vec3 m_wind[kClothCount] = {};
+	float m_invMass[kClothCount] = {};
+	std::vector<SampleClothLink> m_links;
+	int32_t m_colliderIndices[kClothMaxColliders] = {};
+	int m_colliderCount = 0;
+	const b3vDynamicCollider* m_colliders = nullptr;
+	float m_time = 0.0f;
+};
+
+constexpr int kSmokeNx = 24;
+constexpr int kSmokeNy = 14;
+constexpr int kSmokeNz = 24;
+constexpr int kSmokeCells = kSmokeNx * kSmokeNy * kSmokeNz;
+constexpr float kSmokeCellSize = 1.25f;
+constexpr int kMaxSmokeDraws = 640;
+
+class SampleSmokeField
+{
+public:
+	SampleSmokeField()
+		: m_density( kSmokeCells, 0.0f )
+		, m_heat( kSmokeCells, 0.0f )
+		, m_nextDensity( kSmokeCells, 0.0f )
+		, m_nextHeat( kSmokeCells, 0.0f )
+	{
+	}
+
+	void Clear()
+	{
+		m_density.assign( kSmokeCells, 0.0f );
+		m_heat.assign( kSmokeCells, 0.0f );
+		m_activeCells = 0;
+	}
+
+	void SetOrigin( b3Vec3 origin )
+	{
+		m_origin = origin;
+		Clear();
+	}
+
+	void FollowCenter( b3Vec3 center, float floorDepth )
+	{
+		float cs = kSmokeCellSize;
+		b3Vec3 desired = { center.x - 0.5f * cs * (float)kSmokeNx, center.y - floorDepth,
+						   center.z - 0.5f * cs * (float)kSmokeNz };
+		int di = (int)floorf( ( desired.x - m_origin.x ) / cs + 0.5f );
+		int dj = (int)floorf( ( desired.y - m_origin.y ) / cs + 0.5f );
+		int dk = (int)floorf( ( desired.z - m_origin.z ) / cs + 0.5f );
+		if ( di * di < 4 && dj * dj < 4 && dk * dk < 4 )
+		{
+			return;
+		}
+		Shift( di, dj, dk );
+	}
+
+	void Inject( b3Vec3 p, float density, float heat )
+	{
+		int i = (int)floorf( ( p.x - m_origin.x ) / kSmokeCellSize );
+		int j = (int)floorf( ( p.y - m_origin.y ) / kSmokeCellSize );
+		int k = (int)floorf( ( p.z - m_origin.z ) / kSmokeCellSize );
+		if ( InRange( i, j, k ) == false )
+		{
+			return;
+		}
+
+		int c = Index( i, j, k );
+		float d = m_density[c] + density;
+		float h = m_heat[c] + heat;
+		m_density[c] = d < 6.0f ? d : 6.0f;
+		m_heat[c] = h < 1.5f ? h : 1.5f;
+	}
+
+	void Step( float dt, const b3vTurbulence* turbulence, const b3vGeometry* geometry )
+	{
+		if ( dt <= 0.0f )
+		{
+			return;
+		}
+
+		int lo[3] = { kSmokeNx, kSmokeNy, kSmokeNz };
+		int hi[3] = { -1, -1, -1 };
+		for ( int k = 0; k < kSmokeNz; ++k )
+		{
+			for ( int j = 0; j < kSmokeNy; ++j )
+			{
+				for ( int i = 0; i < kSmokeNx; ++i )
+				{
+					if ( m_density[Index( i, j, k )] > 1.0e-3f )
+					{
+						int cell[3] = { i, j, k };
+						for ( int axis = 0; axis < 3; ++axis )
+						{
+							lo[axis] = cell[axis] < lo[axis] ? cell[axis] : lo[axis];
+							hi[axis] = cell[axis] > hi[axis] ? cell[axis] : hi[axis];
+						}
+					}
+				}
+			}
+		}
+
+		m_nextDensity.assign( kSmokeCells, 0.0f );
+		m_nextHeat.assign( kSmokeCells, 0.0f );
+		m_activeCells = 0;
+		if ( hi[0] >= 0 )
+		{
+			int pad = 1 + (int)( 20.0f * dt / kSmokeCellSize );
+			int count[3] = { kSmokeNx, kSmokeNy, kSmokeNz };
+			for ( int axis = 0; axis < 3; ++axis )
+			{
+				lo[axis] = lo[axis] - pad > 0 ? lo[axis] - pad : 0;
+				hi[axis] = hi[axis] + pad < count[axis] - 1 ? hi[axis] + pad : count[axis] - 1;
+			}
+
+			float densityDecay = expf( -0.22f * dt );
+			float heatDecay = expf( -2.2f * dt );
+			for ( int k = lo[2]; k <= hi[2]; ++k )
+			{
+				for ( int j = lo[1]; j <= hi[1]; ++j )
+				{
+					for ( int i = lo[0]; i <= hi[0]; ++i )
+					{
+						b3Vec3 center = CellCenter( i, j, k );
+						if ( geometry != nullptr && b3vGeometry_IsOccludedAt( geometry, center ) )
+						{
+							continue;
+						}
+
+						int c = Index( i, j, k );
+						b3Vec3 velocity = turbulence != nullptr ? b3vTurbulence_SampleWind( turbulence, center ) : b3Vec3_zero;
+						velocity.y += 0.35f + m_buoyancy * m_heat[c];
+						b3Vec3 back = b3MulSub( center, dt, velocity );
+						float gx = ( back.x - m_origin.x ) / kSmokeCellSize - 0.5f;
+						float gy = ( back.y - m_origin.y ) / kSmokeCellSize - 0.5f;
+						float gz = ( back.z - m_origin.z ) / kSmokeCellSize - 0.5f;
+						float d = SampleField( m_density, gx, gy, gz ) * densityDecay;
+						if ( d < 1.0e-4f )
+						{
+							continue;
+						}
+
+						m_nextDensity[c] = d;
+						m_nextHeat[c] = SampleField( m_heat, gx, gy, gz ) * heatDecay;
+						if ( d > 0.04f )
+						{
+							m_activeCells += 1;
+						}
+					}
+				}
+			}
+		}
+
+		m_density.swap( m_nextDensity );
+		m_heat.swap( m_nextHeat );
+	}
+
+	void Render( b3Pos anchor, b3Vec3 focus, float radius ) const
+	{
+		if ( m_activeCells <= 0 )
+		{
+			return;
+		}
+
+		int stride = ( m_activeCells + kMaxSmokeDraws - 1 ) / kMaxSmokeDraws;
+		stride = stride > 1 ? stride : 1;
+		float grow = 1.0f + 0.15f * (float)( stride - 1 );
+		grow = grow < 1.5f ? grow : 1.5f;
+		float radiusSquared = radius * radius;
+		Vec4 light = MakeVec4( 0.62f, 0.6f, 0.57f, 1.0f );
+		Vec4 charcoal = MakeVec4( 0.07f, 0.065f, 0.06f, 1.0f );
+		Vec4 glow = MakeVec4( 2.6f, 0.95f, 0.22f, 1.0f );
+
+		int drawn = 0;
+		for ( int k = 0; k < kSmokeNz && drawn < kMaxSmokeDraws; ++k )
+		{
+			for ( int j = 0; j < kSmokeNy && drawn < kMaxSmokeDraws; ++j )
+			{
+				for ( int i = 0; i < kSmokeNx && drawn < kMaxSmokeDraws; ++i )
+				{
+					int c = Index( i, j, k );
+					float d = m_density[c];
+					if ( d <= 0.04f )
+					{
+						continue;
+					}
+
+					uint32_t hash = HashIndex( (uint32_t)c );
+					if ( hash % (uint32_t)stride != 0u )
+					{
+						continue;
+					}
+
+					b3Vec3 center = CellCenter( i, j, k );
+					if ( b3DistanceSquared( center, focus ) > radiusSquared )
+					{
+						continue;
+					}
+
+					b3Vec3 jitter = { 0.35f * kSmokeCellSize * ( Hash01( hash ) - 0.5f ),
+									  0.35f * kSmokeCellSize * ( Hash01( hash ^ 0x9E3779B9u ) - 0.5f ),
+									  0.35f * kSmokeCellSize * ( Hash01( hash ^ 0x85EBCA6Bu ) - 0.5f ) };
+					float t = Clamp01( d / 1.6f );
+					float hot = Clamp01( 1.6f * m_heat[c] - 0.25f );
+					float aloft = (float)j / (float)( kSmokeNy - 1 );
+					Vec4 smoke = LerpColor( light, charcoal, Clamp01( 0.45f * t + 0.55f * aloft ) );
+					Vec4 color = LerpColor( smoke, glow, 0.8f * hot );
+					float alpha = 0.14f + 0.42f * t + 0.1f * hot;
+					color.w = alpha < 0.65f ? alpha : 0.65f;
+					float sphereRadius = kSmokeCellSize * ( 0.36f + 0.3f * t ) * ( 1.0f - 0.25f * hot ) * grow;
+					b3WorldTransform transform = { b3vToWorld( anchor, b3Add( center, jitter ) ), b3Quat_identity };
+					DrawSphereEx( transform, sphereRadius, color, 0.0f, 1.0f, TRANSPARENT_SHADOW_NONE );
+					drawn += 1;
+				}
+			}
+		}
+	}
+
+	int ActiveCells() const
+	{
+		return m_activeCells;
+	}
+
+private:
+	static bool InRange( int i, int j, int k )
+	{
+		return i >= 0 && i < kSmokeNx && j >= 0 && j < kSmokeNy && k >= 0 && k < kSmokeNz;
+	}
+
+	static int Index( int i, int j, int k )
+	{
+		return ( k * kSmokeNy + j ) * kSmokeNx + i;
+	}
+
+	b3Vec3 CellCenter( int i, int j, int k ) const
+	{
+		return { m_origin.x + kSmokeCellSize * ( (float)i + 0.5f ), m_origin.y + kSmokeCellSize * ( (float)j + 0.5f ),
+				 m_origin.z + kSmokeCellSize * ( (float)k + 0.5f ) };
+	}
+
+	float SampleField( const std::vector<float>& field, float gx, float gy, float gz ) const
+	{
+		float fx0 = floorf( gx );
+		float fy0 = floorf( gy );
+		float fz0 = floorf( gz );
+		int i0 = (int)fx0;
+		int j0 = (int)fy0;
+		int k0 = (int)fz0;
+		float fx = gx - fx0;
+		float fy = gy - fy0;
+		float fz = gz - fz0;
+		float sum = 0.0f;
+		for ( int corner = 0; corner < 8; ++corner )
+		{
+			int ox = corner & 1;
+			int oy = ( corner >> 1 ) & 1;
+			int oz = ( corner >> 2 ) & 1;
+			int i = i0 + ox;
+			int j = j0 + oy;
+			int k = k0 + oz;
+			if ( InRange( i, j, k ) == false )
+			{
+				continue;
+			}
+			float w = ( ox ? fx : 1.0f - fx ) * ( oy ? fy : 1.0f - fy ) * ( oz ? fz : 1.0f - fz );
+			sum += w * field[Index( i, j, k )];
+		}
+		return sum;
+	}
+
+	void Shift( int di, int dj, int dk )
+	{
+		m_nextDensity.assign( kSmokeCells, 0.0f );
+		m_nextHeat.assign( kSmokeCells, 0.0f );
+		for ( int k = 0; k < kSmokeNz; ++k )
+		{
+			for ( int j = 0; j < kSmokeNy; ++j )
+			{
+				for ( int i = 0; i < kSmokeNx; ++i )
+				{
+					int si = i + di;
+					int sj = j + dj;
+					int sk = k + dk;
+					if ( InRange( si, sj, sk ) )
+					{
+						m_nextDensity[Index( i, j, k )] = m_density[Index( si, sj, sk )];
+						m_nextHeat[Index( i, j, k )] = m_heat[Index( si, sj, sk )];
+					}
+				}
+			}
+		}
+		m_density.swap( m_nextDensity );
+		m_heat.swap( m_nextHeat );
+		m_origin = b3Add( m_origin, { kSmokeCellSize * (float)di, kSmokeCellSize * (float)dj,
+									  kSmokeCellSize * (float)dk } );
+	}
+
+	b3Vec3 m_origin = { 0.0f, 0.0f, 0.0f };
+	std::vector<float> m_density;
+	std::vector<float> m_heat;
+	std::vector<float> m_nextDensity;
+	std::vector<float> m_nextHeat;
+	float m_buoyancy = 3.5f;
+	int m_activeCells = 0;
 };
 
 class VortexelSample : public Sample
@@ -1408,6 +2183,31 @@ public:
 		m_plumeCount = plumeCount;
 	}
 
+	void InjectBurningSmoke( SampleSmokeField* smoke, float timeStep )
+	{
+		b3vThermal* thermal = b3vSystem_GetThermal( m_system );
+		if ( thermal == nullptr || m_burning.empty() )
+		{
+			return;
+		}
+
+		b3vThermalBufferView view = b3vThermal_GetBufferView( thermal );
+		for ( int32_t index : m_burning )
+		{
+			if ( index < 0 || index >= view.nodeCount )
+			{
+				continue;
+			}
+			b3Vec3 p = b3Add( view.nodes[index].position, { 0.0f, 0.6f, 0.0f } );
+			smoke->Inject( p, 1.6f * timeStep, 0.9f * timeStep );
+		}
+	}
+
+	void StepSmoke( SampleSmokeField* smoke, float timeStep )
+	{
+		smoke->Step( timeStep, b3vSystem_GetTurbulence( m_system ), b3vSystem_GetGeometry( m_system ) );
+	}
+
 	void AddHeatSource( b3vHeatSourceType type, b3Pos position, float radius, float rate, float lifetime )
 	{
 		b3vThermal* thermal = b3vSystem_GetThermal( m_system );
@@ -1524,7 +2324,9 @@ public:
 
 	bool DrawWindControls( float maxSpeed )
 	{
+		ImGui::SetNextItemWidth( 12.0f * ImGui::GetFontSize() );
 		bool changed = ImGui::SliderFloat( "Wind speed", &m_windSpeed, 0.0f, maxSpeed, "%.1f m/s" );
+		ImGui::SetNextItemWidth( 12.0f * ImGui::GetFontSize() );
 		changed = ImGui::SliderFloat( "Wind direction", &m_windAngle, -180.0f, 180.0f, "%.0f deg" ) || changed;
 		if ( changed )
 		{
@@ -1534,6 +2336,40 @@ public:
 		return changed;
 	}
 
+	float InfoPanelWidthEm() const override
+	{
+		return 28.0f;
+	}
+
+	static bool BeginGrid( const char* id )
+	{
+		return ImGui::BeginTable( id, 2, ImGuiTableFlags_SizingStretchSame );
+	}
+
+	static bool GridButton( const char* label )
+	{
+		ImGui::TableNextColumn();
+		return ImGui::Button( label, ImVec2( -FLT_MIN, 0.0f ) );
+	}
+
+	static bool GridCheckbox( const char* label, bool* value )
+	{
+		ImGui::TableNextColumn();
+		return ImGui::Checkbox( label, value );
+	}
+
+	static void SliderRow( const char* label, float* value, float lower, float upper, const char* format )
+	{
+		ImGui::SetNextItemWidth( 12.0f * ImGui::GetFontSize() );
+		ImGui::SliderFloat( label, value, lower, upper, format );
+	}
+
+	static void SliderRowInt( const char* label, int* value, int lower, int upper )
+	{
+		ImGui::SetNextItemWidth( 12.0f * ImGui::GetFontSize() );
+		ImGui::SliderInt( label, value, lower, upper );
+	}
+
 	void DrawToolSelector()
 	{
 		if ( m_toolCount <= 0 )
@@ -1541,20 +2377,25 @@ public:
 			return;
 		}
 
-		ImGui::SeparatorText( "Click tool (left click; Shift/Ctrl+drag grabs bodies)" );
-		for ( int i = 0; i < m_toolCount; ++i )
+		ImGui::SeparatorText( "Click tool" );
+		ImGui::TextDisabled( "Left click applies; Shift/Ctrl+drag grabs" );
+		ImGui::PushID( "ClickTools" );
+		if ( BeginGrid( "##tools" ) )
 		{
-			if ( i % 2 == 1 )
+			for ( int i = 0; i < m_toolCount; ++i )
 			{
-				ImGui::SameLine( 0.0f, 12.0f );
+				ImGui::TableNextColumn();
+				ImGui::RadioButton( m_toolNames[i], &m_tool, i );
 			}
-			ImGui::RadioButton( m_toolNames[i], &m_tool, i );
+			ImGui::EndTable();
 		}
-		ImGui::SliderFloat( "Tool radius", &m_toolRadius, 0.5f, 12.0f, "%.1f m" );
+		SliderRow( "Tool radius", &m_toolRadius, 0.5f, 12.0f, "%.1f m" );
+		ImGui::PopID();
 	}
 
 	void DrawFlagToggle( const char* label, uint32_t flag )
 	{
+		ImGui::TableNextColumn();
 		bool value = ( m_drawFlags & flag ) != 0u;
 		if ( ImGui::Checkbox( label, &value ) )
 		{
@@ -1564,6 +2405,7 @@ public:
 
 	void DrawSliceToggle( const char* label, uint32_t flag )
 	{
+		ImGui::TableNextColumn();
 		bool value = ( m_sliceFlags & flag ) != 0u;
 		if ( ImGui::Checkbox( label, &value ) )
 		{
@@ -1571,58 +2413,64 @@ public:
 		}
 	}
 
+	virtual void DrawLayerExtras()
+	{
+	}
+
 	void DrawLayerControls( float minSlice, float maxSlice )
 	{
 		ImGui::SeparatorText( "Layers" );
-		ImGui::Checkbox( "Shaded particles", &m_showParticles );
-		ImGui::SameLine();
-		ImGui::Checkbox( "Fire and grass", &m_showThermal );
-		ImGui::SameLine();
-		ImGui::Checkbox( "Idle tufts", &m_showGrass );
-		ImGui::Checkbox( "Wind slice", &m_showWindSlice );
-		ImGui::SameLine();
-		ImGui::Checkbox( "Pressure slice", &m_showPressureSlice );
-		ImGui::SameLine();
-		ImGui::Checkbox( "Dual-mask slice", &m_showMaskSlice );
-		ImGui::SliderFloat( "Slice height", &m_sliceHeight, minSlice, maxSlice, "%.2f m" );
-		ImGui::SliderFloat( "Slice spacing", &m_sliceSpacing, 0.5f, 3.0f, "%.1f m" );
-		DrawFlagToggle( "SDF blocks", B3V_DRAW_GEOMETRY_BLOCKS );
-		ImGui::SameLine();
-		DrawFlagToggle( "Colliders", B3V_DRAW_COLLIDERS );
-		ImGui::SameLine();
-		DrawFlagToggle( "Emitters", B3V_DRAW_EMITTERS );
-		ImGui::SameLine();
-		DrawFlagToggle( "Indoor volumes", B3V_DRAW_INDOOR_VOLUMES );
-		ImGui::Checkbox( "Cursor ring and readout", &m_showCursor );
-		ImGui::SliderFloat( "Draw radius", &m_drawRadius, 8.0f, 80.0f, "%.0f m" );
+		ImGui::PushID( "Layers" );
+		if ( BeginGrid( "##layers" ) )
+		{
+			GridCheckbox( "Particles", &m_showParticles );
+			GridCheckbox( "Fire and grass", &m_showThermal );
+			GridCheckbox( "Idle tufts", &m_showGrass );
+			GridCheckbox( "Cursor readout", &m_showCursor );
+			GridCheckbox( "Wind slice", &m_showWindSlice );
+			GridCheckbox( "Pressure slice", &m_showPressureSlice );
+			GridCheckbox( "Dual-mask slice", &m_showMaskSlice );
+			DrawFlagToggle( "SDF blocks", B3V_DRAW_GEOMETRY_BLOCKS );
+			DrawFlagToggle( "Colliders", B3V_DRAW_COLLIDERS );
+			DrawFlagToggle( "Emitters", B3V_DRAW_EMITTERS );
+			DrawFlagToggle( "Indoor volumes", B3V_DRAW_INDOOR_VOLUMES );
+			DrawLayerExtras();
+			ImGui::EndTable();
+		}
+		SliderRow( "Slice height", &m_sliceHeight, minSlice, maxSlice, "%.2f m" );
+		SliderRow( "Slice spacing", &m_sliceSpacing, 0.5f, 3.0f, "%.1f m" );
+		SliderRow( "Draw radius", &m_drawRadius, 8.0f, 80.0f, "%.0f m" );
+		ImGui::PopID();
 	}
 
 	void DrawSystemStats()
 	{
 		if ( m_system == nullptr )
 		{
-			ImGui::TextColored( ImVec4( 1.0f, 0.3f, 0.3f, 1.0f ), "b3vSystem creation failed (%.1f MiB requested)",
+			ImGui::PushStyleColor( ImGuiCol_Text, ImVec4( 1.0f, 0.3f, 0.3f, 1.0f ) );
+			ImGui::TextWrapped( "b3vSystem creation failed (%.1f MiB requested)",
 								(double)m_budget.totalBytes / (double)B3V_MIB );
+			ImGui::PopStyleColor();
 			return;
 		}
 
 		b3vSystemStats stats = b3vSystem_GetStats( m_system );
 		double mib = 1.0 / (double)B3V_MIB;
 		ImGui::SeparatorText( "Vortexel" );
-		ImGui::Text( "Step %.2f ms, memory %.1f MiB", (double)stats.stepMilliseconds,
-					 (double)stats.memory.totalBytes * mib );
-		ImGui::Text( "Geometry %.1f  Turbulence %.1f  Thermal %.1f  Physics %.1f MiB",
-					 (double)stats.memory.geometryBytes * mib, (double)stats.memory.turbulenceBytes * mib,
-					 (double)stats.memory.thermalBytes * mib, (double)stats.memory.physicsBytes * mib );
-		ImGui::Text( "Blocks %d / %d, queued regions %d, colliders %d", stats.geometry.allocatedBlocks,
-					 stats.geometry.blockCapacity, stats.geometry.queuedRegions, stats.geometry.colliderCount );
-		ImGui::Text( "Wind cells %d (solid %d), max speed %.1f m/s, residual %.2e", stats.turbulence.cellCount,
-					 stats.turbulence.solidCells, (double)stats.turbulence.maxSpeed,
-					 (double)stats.turbulence.divergenceResidual );
-		ImGui::Text( "Thermal nodes %d, burning %d, burned out %d", stats.thermal.nodeCount, stats.thermal.burningCount,
-					 stats.thermal.burnedOutCount );
-		ImGui::Text( "Particles %d / %d, resting %d, wake-ups %d", stats.physics.particleCount, m_particleCapacity,
-					 stats.physics.restingCount, stats.physics.wakeUps );
+		ImGui::TextWrapped( "Step %.2f ms, memory %.1f MiB", (double)stats.stepMilliseconds,
+							(double)stats.memory.totalBytes * mib );
+		ImGui::TextWrapped( "Geometry %.1f, wind %.1f, thermal %.1f, physics %.1f MiB",
+							(double)stats.memory.geometryBytes * mib, (double)stats.memory.turbulenceBytes * mib,
+							(double)stats.memory.thermalBytes * mib, (double)stats.memory.physicsBytes * mib );
+		ImGui::TextWrapped( "Blocks %d / %d, queued %d, colliders %d", stats.geometry.allocatedBlocks,
+							stats.geometry.blockCapacity, stats.geometry.queuedRegions, stats.geometry.colliderCount );
+		ImGui::TextWrapped( "Wind cells %d (solid %d), max %.1f m/s, residual %.2e", stats.turbulence.cellCount,
+							stats.turbulence.solidCells, (double)stats.turbulence.maxSpeed,
+							(double)stats.turbulence.divergenceResidual );
+		ImGui::TextWrapped( "Thermal nodes %d, burning %d, burned out %d", stats.thermal.nodeCount,
+							stats.thermal.burningCount, stats.thermal.burnedOutCount );
+		ImGui::TextWrapped( "Particles %d / %d, resting %d, wake-ups %d", stats.physics.particleCount,
+							m_particleCapacity, stats.physics.restingCount, stats.physics.wakeUps );
 	}
 
 	VortexelTaskPool m_pool;
@@ -1671,8 +2519,7 @@ public:
 	int m_lastEventCount = 0;
 };
 
-static const char* const kGeometryTools[] = { "Raycast Probe", "Manual Build Brush", "Spawn Debris Burst",
-											  "Grab Bodies" };
+static const char* const kGeometryTools[] = { "Raycast Probe", "Build Brush", "Debris Burst", "Grab Bodies" };
 
 class VortexelGeometrySdf : public VortexelSample
 {
@@ -1853,65 +2700,73 @@ public:
 
 	bool DrawControls() override
 	{
-		ImGui::TextUnformatted( "Thin roof rain test (RE:2026 slides 42-45)" );
-		if ( ImGui::Checkbox( "Thin-Roof Collider (Hole Prevention)", &m_thinRoof ) )
+		ImGui::TextWrapped( "Thin roof rain test (RE:2026 slides 42-45)" );
+		ImGui::PushID( "GeometrySdf" );
+		if ( BeginGrid( "##roof" ) )
 		{
-			BuildSystem();
+			if ( GridCheckbox( "Thin-roof collider", &m_thinRoof ) )
+			{
+				BuildSystem();
+			}
+			GridCheckbox( "Live rain", &m_rain );
+			ImGui::EndTable();
 		}
-		ImGui::Checkbox( "Live rain stream", &m_rain );
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth( 120.0f );
-		ImGui::SliderInt( "Drops per step", &m_rainRate, 1, 40 );
-		ImGui::Text( "Rain on roof %d, falling through below roof %d", m_roofHeld, m_roofLeaked );
-
-		DrawToolSelector();
+		SliderRowInt( "Drops per step", &m_rainRate, 1, 40 );
+		ImGui::TextWrapped( "Rain on roof %d, falling through %d", m_roofHeld, m_roofLeaked );
 
 		b3vGeometry* geometry = b3vSystem_GetGeometry( m_system );
-		if ( geometry != nullptr )
+		b3vPhysics* physics = b3vSystem_GetPhysics( m_system );
+		ImGui::SeparatorText( "SDF build" );
+		if ( BeginGrid( "##build" ) )
 		{
-			if ( ImGui::Checkbox( "Manual build (auto build off)", &m_manualBuild ) )
+			ImGui::TableNextColumn();
+			if ( geometry != nullptr && ImGui::Checkbox( "Manual build", &m_manualBuild ) )
 			{
 				b3vGeometry_EnableAutoBuild( geometry, m_manualBuild == false );
 			}
-			if ( ImGui::Button( "Build Around Cursor" ) )
+			if ( GridButton( "Build at cursor" ) && geometry != nullptr )
 			{
 				b3vGeometry_RequestBuild( geometry, LocalCube( ToLocal( CursorOrPivot() ), m_toolRadius ) );
 			}
-			ImGui::SameLine();
-			if ( ImGui::Button( "Clear SDF" ) )
+			if ( GridButton( "Clear SDF" ) && geometry != nullptr )
 			{
 				b3vGeometry_Clear( geometry );
 			}
-			ImGui::SameLine();
-			if ( ImGui::Button( "Debris Burst" ) )
+			if ( GridButton( "Debris burst" ) && m_system != nullptr )
 			{
 				SpawnDebrisBurst( b3OffsetPos( CursorOrPivot(), { 0.0f, 3.0f, 0.0f } ), 150, 5.0f );
 			}
+			if ( GridButton( "Clear particles" ) && physics != nullptr )
+			{
+				b3vPhysics_Clear( physics );
+			}
+			ImGui::EndTable();
+		}
+		if ( geometry != nullptr )
+		{
 			ImGui::Text( "Build complete: %s", b3vGeometry_IsBuildComplete( geometry ) ? "yes" : "no" );
 		}
+		ImGui::PopID();
 
-		b3vPhysics* physics = b3vSystem_GetPhysics( m_system );
-		if ( ImGui::Button( "Clear particles" ) && physics != nullptr )
-		{
-			b3vPhysics_Clear( physics );
-		}
-
+		DrawToolSelector();
 		DrawLayerControls( -4.0f, 14.0f );
-		DrawFlagToggle( "SDF surface points", B3V_DRAW_SDF_SURFACE );
-		ImGui::SameLine();
-		DrawSliceToggle( "Occlusion slice", B3V_DRAW_OCCLUSION );
-		ImGui::SameLine();
-		DrawFlagToggle( "Build queue", B3V_DRAW_BUILD_QUEUE );
 
 		if ( m_probeValid )
 		{
-			ImGui::Text( "Probe (%.2f, %.2f, %.2f) normal (%.0f, %.0f, %.0f)", (double)m_probePoint.x,
-						 (double)m_probePoint.y, (double)m_probePoint.z, (double)m_probeNormal.x,
-						 (double)m_probeNormal.y, (double)m_probeNormal.z );
+			ImGui::TextWrapped( "Probe (%.2f, %.2f, %.2f) normal (%.0f, %.0f, %.0f)", (double)m_probePoint.x,
+								(double)m_probePoint.y, (double)m_probePoint.z, (double)m_probeNormal.x,
+								(double)m_probeNormal.y, (double)m_probeNormal.z );
 		}
 
 		DrawSystemStats();
 		return true;
+	}
+
+	void DrawLayerExtras() override
+	{
+		DrawFlagToggle( "SDF surface", B3V_DRAW_SDF_SURFACE );
+		DrawSliceToggle( "Occlusion slice", B3V_DRAW_OCCLUSION );
+		DrawFlagToggle( "Build queue", B3V_DRAW_BUILD_QUEUE );
 	}
 
 	static Sample* Create( SampleContext* context )
@@ -1932,8 +2787,8 @@ public:
 
 static int sampleVortexelGeometrySdf = RegisterSample( "Vortexel", "Geometry SDF", VortexelGeometrySdf::Create );
 
-static const char* const kWindTunnelTools[] = { "Wind Blast (1 s)",		  "Spawn Crate & Leaves", "Toggle Cone Fan",
-												"Toggle Cylinder Vortex", "Box Calm Zone",		  "Grab Bodies" };
+static const char* const kWindTunnelTools[] = { "Wind Blast",	 "Crate + Leaves", "Cone Fan",
+												"Cylinder Vortex", "Box Calm Zone",	 "Grab Bodies" };
 
 struct VortexelBodySpot
 {
@@ -2039,6 +2894,31 @@ public:
 		m_toolNames = kWindTunnelTools;
 		m_toolCount = (int)( sizeof( kWindTunnelTools ) / sizeof( kWindTunnelTools[0] ) );
 		m_toolRadius = 6.0f;
+
+		m_cloth = true;
+		SampleClothDef canyon;
+		canyon.top = { 2.0f, 5.0f, 1.0f };
+		canyon.fly = { 1.0f, 0.0f, 0.0f };
+		canyon.width = 3.0f;
+		canyon.height = 2.0f;
+		canyon.supportY = 0.0f;
+		canyon.pin = kClothPinHoist;
+		canyon.primary = 0xB0102Au;
+		canyon.secondary = 0xF2B21Bu;
+		canyon.trim = 0x1C2A6Bu;
+		m_canyonBanner.Init( canyon );
+
+		SampleClothDef indoorBanner;
+		indoorBanner.top = { house.x + 0.5f, 2.55f, house.z - 0.9f };
+		indoorBanner.fly = { 0.0f, 0.0f, 1.0f };
+		indoorBanner.width = 1.8f;
+		indoorBanner.height = 1.4f;
+		indoorBanner.supportY = 2.95f;
+		indoorBanner.pin = kClothPinTop;
+		indoorBanner.primary = 0x0F8B8Du;
+		indoorBanner.secondary = 0x7FD4C9u;
+		indoorBanner.trim = 0xF2B21Bu;
+		m_indoorBanner.Init( indoorBanner );
 	}
 
 	~VortexelWindTunnel() override
@@ -2160,7 +3040,18 @@ public:
 
 	void PostSystemStep( float timeStep ) override
 	{
-		(void)timeStep;
+		if ( m_cloth )
+		{
+			b3vTurbulence* turbulence = b3vSystem_GetTurbulence( m_system );
+			b3vGeometry* geometry = b3vSystem_GetGeometry( m_system );
+			m_canyonBanner.Step( timeStep, turbulence, geometry );
+			m_indoorBanner.Step( timeStep, turbulence, geometry );
+		}
+		SpawnTracers();
+	}
+
+	void SpawnTracers()
+	{
 		if ( m_tracers == false || m_shapes.mote < 0 || m_shapes.leaf < 0 )
 		{
 			return;
@@ -2193,6 +3084,12 @@ public:
 		b3Pos inlet = b3OffsetPos( b3Pos_zero, b3Add( b3MulSV( -27.0f, WindDirection() ), { 0.0f, 7.5f, 0.0f } ) );
 		DrawString3D( inlet, MakeVec4( 0.6f, 1.6f, 2.0f, 1.0f ), "tracer inlet %.1f m/s", (double)b3Length( wind ) );
 		DrawString3D( { 12.0f, 3.8f, -2.0f }, MakeVec4( 0.4f, 2.0f, 0.6f, 1.0f ), "indoor volume: calm" );
+		if ( m_cloth )
+		{
+			b3Pos anchor = b3vSystem_GetAnchor( m_system );
+			m_canyonBanner.Render( anchor );
+			m_indoorBanner.Render( anchor );
+		}
 	}
 
 	bool DrawControls() override
@@ -2200,50 +3097,67 @@ public:
 		DrawWindControls( 20.0f );
 
 		b3vTurbulence* turbulence = b3vSystem_GetTurbulence( m_system );
-		if ( turbulence != nullptr && ImGui::Checkbox( "Simulation (off = fallback)", &m_simulation ) )
+		ImGui::PushID( "WindTunnel" );
+		if ( BeginGrid( "##flow" ) )
 		{
-			b3vTurbulence_EnableSimulation( turbulence, m_simulation );
+			ImGui::TableNextColumn();
+			if ( turbulence != nullptr && ImGui::Checkbox( "Grid simulation", &m_simulation ) )
+			{
+				b3vTurbulence_EnableSimulation( turbulence, m_simulation );
+			}
+			GridCheckbox( "Flow tracers", &m_tracers );
+			if ( GridCheckbox( "Cloth banners", &m_cloth ) && m_cloth )
+			{
+				m_canyonBanner.Reset();
+				m_indoorBanner.Reset();
+			}
+			ImGui::EndTable();
 		}
+		SliderRowInt( "Tracers per step", &m_tracerRate, 1, 24 );
+		ImGui::PopID();
 
-		ImGui::Checkbox( "Flow tracers", &m_tracers );
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth( 120.0f );
-		ImGui::SliderInt( "Per step", &m_tracerRate, 1, 24 );
-
-		if ( ImGui::Button( "Cone Fan" ) )
+		ImGui::SeparatorText( "Emitter presets" );
+		ImGui::PushID( "Presets" );
+		if ( BeginGrid( "##presets" ) )
 		{
-			ToggleEmitter( &m_fan, FanDef( b3OffsetPos( b3Pos_zero, b3Add( b3MulSV( -24.0f, WindDirection() ),
-																		   { 0.0f, 2.0f, 0.0f } ) ) ) );
+			if ( GridButton( "Cone Fan" ) )
+			{
+				ToggleEmitter( &m_fan, FanDef( b3OffsetPos( b3Pos_zero, b3Add( b3MulSV( -24.0f, WindDirection() ),
+																			   { 0.0f, 2.0f, 0.0f } ) ) ) );
+			}
+			if ( GridButton( "Cylinder Vortex" ) )
+			{
+				ToggleEmitter( &m_vortex, VortexDef( { 0.0f, 4.0f, 0.0f } ) );
+			}
+			if ( GridButton( "Box Calm Zone" ) )
+			{
+				ToggleEmitter( &m_calm, CalmDef( { -10.0f, 2.0f, 0.0f }, 4.5f ) );
+			}
+			if ( GridButton( "Clear" ) )
+			{
+				ClearPresets();
+			}
+			ImGui::EndTable();
 		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Cylinder Vortex" ) )
-		{
-			ToggleEmitter( &m_vortex, VortexDef( { 0.0f, 4.0f, 0.0f } ) );
-		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Box Calm Zone" ) )
-		{
-			ToggleEmitter( &m_calm, CalmDef( { -10.0f, 2.0f, 0.0f }, 4.5f ) );
-		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Clear" ) )
-		{
-			ClearPresets();
-		}
+		ImGui::PopID();
 
 		DrawToolSelector();
 		DrawLayerControls( 0.0f, 12.0f );
-		DrawSliceToggle( "Engine injection mask", B3V_DRAW_INJECTION_MASK );
 
 		if ( m_system != nullptr )
 		{
 			b3Vec3 wind = b3vSystem_SampleWind( m_system, b3OffsetPos( CursorOrPivot(), { 0.0f, 0.5f, 0.0f } ) );
-			ImGui::Text( "Wind at cursor (%.1f, %.1f, %.1f)", (double)wind.x, (double)wind.y, (double)wind.z );
-			ImGui::Text( "Dynamic bodies %d + spawned %d", (int)m_bodies.size(), (int)m_spawnedBodies.size() );
+			ImGui::TextWrapped( "Wind at cursor (%.1f, %.1f, %.1f)", (double)wind.x, (double)wind.y, (double)wind.z );
+			ImGui::TextWrapped( "Dynamic bodies %d + spawned %d", (int)m_bodies.size(), (int)m_spawnedBodies.size() );
 		}
 
 		DrawSystemStats();
 		return true;
+	}
+
+	void DrawLayerExtras() override
+	{
+		DrawSliceToggle( "Injection mask", B3V_DRAW_INJECTION_MASK );
 	}
 
 	static Sample* Create( SampleContext* context )
@@ -2259,12 +3173,15 @@ public:
 	bool m_simulation;
 	bool m_tracers;
 	int m_tracerRate;
+	bool m_cloth;
+	SampleCloth m_canyonBanner;
+	SampleCloth m_indoorBanner;
 };
 
 static int sampleVortexelWindTunnel = RegisterSample( "Vortexel", "Wind Tunnel", VortexelWindTunnel::Create );
 
-static const char* const kGrassFireTools[] = {
-	"Ignite", "Extinguish", "Wind Gust", "Sword Sweep at Cursor", "Spawn Leaves & Debris", "Grab Bodies" };
+static const char* const kGrassFireTools[] = { "Ignite",		"Extinguish",	   "Wind Gust",
+											   "Sword Sweep", "Leaves + Debris", "Grab Bodies" };
 
 class VortexelGrassFire : public VortexelSample
 {
@@ -2366,6 +3283,10 @@ public:
 		m_toolNames = kGrassFireTools;
 		m_toolCount = (int)( sizeof( kGrassFireTools ) / sizeof( kGrassFireTools[0] ) );
 		m_toolRadius = 1.5f;
+
+		m_smokeOn = true;
+		m_smoke.SetOrigin( { -6.0f - 0.5f * kSmokeCellSize * (float)kSmokeNx, -4.0f,
+							 -0.5f * kSmokeCellSize * (float)kSmokeNz } );
 
 		PopulateNodes();
 		SpawnPebbles();
@@ -2575,82 +3496,106 @@ public:
 			EmitFireEmbers( m_emberRate );
 		}
 		UpdatePlumes( timeStep );
+
+		if ( m_smokeOn )
+		{
+			m_smoke.FollowCenter( ToLocal( m_camera->m_pivot ), 4.0f );
+			InjectBurningSmoke( &m_smoke, timeStep );
+			StepSmoke( &m_smoke, timeStep );
+		}
+	}
+
+	void RenderExtras() override
+	{
+		if ( m_smokeOn )
+		{
+			m_smoke.Render( b3vSystem_GetAnchor( m_system ), ToLocal( m_camera->m_pivot ), m_drawRadius );
+		}
 	}
 
 	bool DrawControls() override
 	{
-		ImGui::TextUnformatted( "Keys: B debris  L leaves  S sword  E extinguish at cursor" );
+		ImGui::TextWrapped( "Keys: B debris, L leaves, S sword, E extinguish at cursor" );
 		DrawWindControls( 15.0f );
-
-		if ( ImGui::Button( "Ignite at cursor" ) )
-		{
-			AddHeatSource( b3v_heatForcedIgnite, CursorOrPivot(), 1.5f, 1.0f, 0.25f );
-		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Extinguish (E)" ) )
-		{
-			AddHeatSource( b3v_heatForcedExtinguish, CursorOrPivot(), 4.0f, 1.0f, 0.25f );
-		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Wind gust" ) )
-		{
-			CreateBlast( b3OffsetPos( CursorOrPivot(), { 0.0f, 0.5f, 0.0f } ), 6.0f, 16.0f, 1.0f );
-		}
-
-		if ( ImGui::Button( "Debris (B)" ) )
-		{
-			SpawnDebris( CursorOrPivot() );
-		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Leaves (L)" ) )
-		{
-			SpawnLeaves( CursorOrPivot() );
-		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Sword (S)" ) )
-		{
-			StartSwordSweep();
-		}
 
 		b3vThermal* thermal = b3vSystem_GetThermal( m_system );
 		b3vPhysics* physics = b3vSystem_GetPhysics( m_system );
-		if ( ImGui::Button( "Regrow grass" ) && thermal != nullptr )
+		ImGui::PushID( "GrassFire" );
+		ImGui::SeparatorText( "Actions at cursor" );
+		if ( BeginGrid( "##actions" ) )
 		{
-			for ( int i = 0; i < m_nodeCount; ++i )
+			if ( GridButton( "Ignite" ) )
 			{
-				b3vThermal_ResetNode( thermal, i );
+				AddHeatSource( b3v_heatForcedIgnite, CursorOrPivot(), 1.5f, 1.0f, 0.25f );
 			}
-		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Reset particles" ) && physics != nullptr )
-		{
-			b3vPhysics_Clear( physics );
-			SpawnPebbles();
-			SpawnRestingLeaves( 1200 );
+			if ( GridButton( "Extinguish (E)" ) )
+			{
+				AddHeatSource( b3v_heatForcedExtinguish, CursorOrPivot(), 4.0f, 1.0f, 0.25f );
+			}
+			if ( GridButton( "Wind gust" ) )
+			{
+				CreateBlast( b3OffsetPos( CursorOrPivot(), { 0.0f, 0.5f, 0.0f } ), 6.0f, 16.0f, 1.0f );
+			}
+			if ( GridButton( "Debris (B)" ) )
+			{
+				SpawnDebris( CursorOrPivot() );
+			}
+			if ( GridButton( "Leaves (L)" ) )
+			{
+				SpawnLeaves( CursorOrPivot() );
+			}
+			if ( GridButton( "Sword (S)" ) )
+			{
+				StartSwordSweep();
+			}
+			if ( GridButton( "Regrow grass" ) && thermal != nullptr )
+			{
+				for ( int i = 0; i < m_nodeCount; ++i )
+				{
+					b3vThermal_ResetNode( thermal, i );
+				}
+			}
+			if ( GridButton( "Reset particles" ) && physics != nullptr )
+			{
+				b3vPhysics_Clear( physics );
+				SpawnPebbles();
+				SpawnRestingLeaves( 1200 );
+			}
+			ImGui::EndTable();
 		}
 
-		ImGui::Checkbox( "Fire embers", &m_embers );
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth( 120.0f );
-		ImGui::SliderInt( "Max per step", &m_emberRate, 1, 64 );
-		ImGui::Checkbox( "Thermal Updraft Plumes", &m_updraft );
-		ImGui::SameLine();
-		ImGui::Text( "(%d active)", m_updraft ? m_plumeCount : 0 );
+		ImGui::SeparatorText( "Fire effects" );
+		if ( BeginGrid( "##effects" ) )
+		{
+			GridCheckbox( "Fire embers", &m_embers );
+			GridCheckbox( "Updraft plumes", &m_updraft );
+			if ( GridCheckbox( "Smoke fluid", &m_smokeOn ) )
+			{
+				m_smoke.Clear();
+			}
+			ImGui::TableNextColumn();
+			ImGui::Text( "%d plumes", m_updraft ? m_plumeCount : 0 );
+			ImGui::EndTable();
+		}
+		SliderRowInt( "Embers per step", &m_emberRate, 1, 64 );
+		ImGui::PopID();
 
 		DrawToolSelector();
 		DrawLayerControls( -4.0f, 10.0f );
-		DrawFlagToggle( "Engine thermal nodes", B3V_DRAW_THERMAL_NODES );
-		ImGui::SameLine();
-		DrawFlagToggle( "Thermal links", B3V_DRAW_THERMAL_LINKS );
-		ImGui::SameLine();
-		DrawFlagToggle( "Particle contacts", B3V_DRAW_PARTICLE_CONTACTS );
 
-		ImGui::Text( "Thermal events this step %d, burning nodes %d", m_lastEventCount, (int)m_burning.size() );
-		ImGui::Text( "Ignited %d, burned out %d, extinguished %d", m_ignited, m_burnedOut, m_extinguished );
-		ImGui::Text( "Grass nodes %d", m_nodeCount );
+		ImGui::TextWrapped( "Thermal events this step %d, burning nodes %d", m_lastEventCount, (int)m_burning.size() );
+		ImGui::TextWrapped( "Ignited %d, burned out %d, extinguished %d", m_ignited, m_burnedOut, m_extinguished );
+		ImGui::TextWrapped( "Grass nodes %d, smoke cells %d", m_nodeCount, m_smokeOn ? m_smoke.ActiveCells() : 0 );
 
 		DrawSystemStats();
 		return true;
+	}
+
+	void DrawLayerExtras() override
+	{
+		DrawFlagToggle( "Thermal nodes", B3V_DRAW_THERMAL_NODES );
+		DrawFlagToggle( "Thermal links", B3V_DRAW_THERMAL_LINKS );
+		DrawFlagToggle( "Particle contacts", B3V_DRAW_PARTICLE_CONTACTS );
 	}
 
 	static Sample* Create( SampleContext* context )
@@ -2666,11 +3611,13 @@ public:
 	int m_nodeCount;
 	bool m_embers;
 	int m_emberRate;
+	bool m_smokeOn;
+	SampleSmokeField m_smoke;
 };
 
 static int sampleVortexelGrassFire = RegisterSample( "Vortexel", "Grass Fire and Debris", VortexelGrassFire::Create );
 
-static const char* const kCourtyardTools[] = { "Fireball",	  "Wind Gust",	 "Water Extinguish", "Drop Crate + Debris",
+static const char* const kCourtyardTools[] = { "Fireball",	  "Wind Gust",	 "Water Douse", "Crate + Debris",
 											   "Drop Leaves", "SDF Raycast", "Grab Bodies" };
 
 class VortexelCourtyard : public VortexelSample
@@ -2794,6 +3741,35 @@ public:
 		m_toolNames = kCourtyardTools;
 		m_toolCount = (int)( sizeof( kCourtyardTools ) / sizeof( kCourtyardTools[0] ) );
 		m_toolRadius = 2.5f;
+
+		m_clothOn = true;
+		SampleClothDef gate;
+		gate.top = { 16.0f, 4.2f, 4.5f };
+		gate.fly = { 0.0f, 0.0f, 1.0f };
+		gate.width = 3.0f;
+		gate.height = 2.6f;
+		gate.supportY = 0.0f;
+		gate.pin = kClothPinTop;
+		gate.primary = 0x1F4FB8u;
+		gate.secondary = 0xF2B21Bu;
+		gate.trim = 0xB0102Au;
+		m_gateBanner.Init( gate );
+
+		SampleClothDef pennant;
+		pennant.top = { kHutX - 1.4f, kHutHeight + 1.9f, kHutZ + 1.2f };
+		pennant.fly = { 1.0f, 0.0f, 0.0f };
+		pennant.width = 1.6f;
+		pennant.height = 0.9f;
+		pennant.taper = 0.75f;
+		pennant.supportY = kHutHeight + 0.14f;
+		pennant.pin = kClothPinHoist;
+		pennant.primary = 0xC8102Eu;
+		pennant.secondary = 0xF2B21Bu;
+		pennant.trim = 0x1C2A6Bu;
+		m_pennant.Init( pennant );
+
+		m_smokeOn = true;
+		m_smoke.SetOrigin( { -22.0f, -0.5f, -19.0f } );
 
 		PopulateGrass();
 		SpawnLeafDrifts();
@@ -2971,6 +3947,24 @@ public:
 
 		UpdatePlumes( timeStep );
 
+		if ( m_clothOn )
+		{
+			b3vTurbulence* turbulence = b3vSystem_GetTurbulence( m_system );
+			b3vGeometry* geometry = b3vSystem_GetGeometry( m_system );
+			m_gateBanner.Step( timeStep, turbulence, geometry );
+			m_pennant.Step( timeStep, turbulence, geometry );
+		}
+
+		if ( m_smokeOn )
+		{
+			InjectBurningSmoke( &m_smoke, timeStep );
+			if ( m_campfire )
+			{
+				m_smoke.Inject( { kCampX, 0.9f, kCampZ }, 3.0f * timeStep, 1.2f * timeStep );
+			}
+			StepSmoke( &m_smoke, timeStep );
+		}
+
 		if ( m_rain )
 		{
 			SpawnRain( { kHutX, 0.0f, kHutZ }, kHutHalf + 1.5f, kHutHeight + 6.0f, m_rainRate );
@@ -2997,46 +3991,71 @@ public:
 					  "thin roof + indoor volume" );
 		DrawString3D( { kCampX, 1.8f, kCampZ }, MakeVec4( 2.4f, 1.2f, 0.3f, 1.0f ), "campfire %s",
 					  m_campfire ? "lit" : "out" );
+
+		b3Pos anchor = b3vSystem_GetAnchor( m_system );
+		if ( m_clothOn )
+		{
+			m_gateBanner.Render( anchor );
+			m_pennant.Render( anchor );
+		}
+		if ( m_smokeOn )
+		{
+			m_smoke.Render( anchor, ToLocal( m_camera->m_pivot ), m_drawRadius );
+		}
 	}
 
 	bool DrawControls() override
 	{
-		ImGui::TextUnformatted( "Courtyard: wind, fire, rain, leaves and bodies at once" );
+		ImGui::TextWrapped( "Courtyard: wind, fire, rain, cloth, smoke, leaves and bodies at once" );
 		DrawWindControls( 15.0f );
-
-		ImGui::Checkbox( "Campfire lit", &m_campfire );
-		ImGui::SameLine();
-		ImGui::Checkbox( "Embers", &m_embers );
-		ImGui::SameLine();
-		ImGui::Checkbox( "Updraft plumes", &m_updraft );
-		ImGui::Checkbox( "Rain on the thin roof", &m_rain );
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth( 120.0f );
-		ImGui::SliderInt( "Drops", &m_rainRate, 1, 30 );
-		ImGui::SliderFloat( "Windmill speed", &m_rotorSpeed, -4.0f, 4.0f, "%.1f rad/s" );
 
 		b3vThermal* thermal = b3vSystem_GetThermal( m_system );
 		b3vPhysics* physics = b3vSystem_GetPhysics( m_system );
-		if ( ImGui::Button( "Regrow grass" ) && thermal != nullptr )
+		ImGui::PushID( "Courtyard" );
+		if ( BeginGrid( "##effects" ) )
 		{
-			for ( int i = 0; i < m_nodeCount; ++i )
+			GridCheckbox( "Campfire lit", &m_campfire );
+			GridCheckbox( "Embers", &m_embers );
+			GridCheckbox( "Updraft plumes", &m_updraft );
+			GridCheckbox( "Rain on roof", &m_rain );
+			if ( GridCheckbox( "Cloth banners", &m_clothOn ) && m_clothOn )
 			{
-				b3vThermal_ResetNode( thermal, i );
+				m_gateBanner.Reset();
+				m_pennant.Reset();
 			}
+			if ( GridCheckbox( "Smoke fluid", &m_smokeOn ) )
+			{
+				m_smoke.Clear();
+			}
+			ImGui::EndTable();
 		}
-		ImGui::SameLine();
-		if ( ImGui::Button( "Reset leaves" ) && physics != nullptr )
+		SliderRowInt( "Rain drops", &m_rainRate, 1, 30 );
+		SliderRow( "Windmill speed", &m_rotorSpeed, -4.0f, 4.0f, "%.1f rad/s" );
+		if ( BeginGrid( "##resets" ) )
 		{
-			b3vPhysics_Clear( physics );
-			SpawnLeafDrifts();
+			if ( GridButton( "Regrow grass" ) && thermal != nullptr )
+			{
+				for ( int i = 0; i < m_nodeCount; ++i )
+				{
+					b3vThermal_ResetNode( thermal, i );
+				}
+			}
+			if ( GridButton( "Reset leaves" ) && physics != nullptr )
+			{
+				b3vPhysics_Clear( physics );
+				SpawnLeafDrifts();
+			}
+			ImGui::EndTable();
 		}
+		ImGui::PopID();
 
 		DrawToolSelector();
 		DrawLayerControls( 0.0f, 6.0f );
 
-		ImGui::Text( "Grass nodes %d, burning %d | ignited %d, burned out %d, extinguished %d", m_nodeCount,
-					 (int)m_burning.size(), m_ignited, m_burnedOut, m_extinguished );
-		ImGui::Text( "Dynamic bodies %d + spawned %d", (int)m_bodies.size(), (int)m_spawnedBodies.size() );
+		ImGui::TextWrapped( "Grass nodes %d, burning %d, smoke cells %d", m_nodeCount, (int)m_burning.size(),
+							m_smokeOn ? m_smoke.ActiveCells() : 0 );
+		ImGui::TextWrapped( "Ignited %d, burned out %d, extinguished %d", m_ignited, m_burnedOut, m_extinguished );
+		ImGui::TextWrapped( "Dynamic bodies %d + spawned %d", (int)m_bodies.size(), (int)m_spawnedBodies.size() );
 		DrawSystemStats();
 		return true;
 	}
@@ -3055,6 +4074,11 @@ public:
 	bool m_rain;
 	int m_rainRate;
 	bool m_embers;
+	bool m_clothOn;
+	bool m_smokeOn;
+	SampleCloth m_gateBanner;
+	SampleCloth m_pennant;
+	SampleSmokeField m_smoke;
 };
 
 static int sampleVortexelCourtyard = RegisterSample( "Vortexel", "Vortexel Courtyard", VortexelCourtyard::Create );
