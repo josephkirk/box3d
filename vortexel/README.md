@@ -53,7 +53,7 @@ Vortexel requires CMake 3.22 or newer and a C17 compiler. The interactive sample
 |---|---|
 | `box3d_vortexel` | The Vortexel library |
 | `vortexel_test` | The Vortexel test executable |
-| `samples` | The Box3D samples application, including the three Vortexel samples |
+| `samples` | The Box3D samples application, including the five Vortexel samples |
 | `test` | The upstream Box3D test executable |
 
 ### Commands
@@ -178,6 +178,7 @@ Each module can also be used directly through its own header (`b3vGeometry_Creat
 | File | Contents |
 |---|---|
 | `sample_vortexel.cpp` | The `Geometry SDF`, `Wind Tunnel`, `Grass Fire and Debris`, and `Vortexel Courtyard` samples |
+| `sample_vortexel_sky_vessel.cpp` | The `Sky Vessel` aerodynamic sailing and storm-vortex sandbox |
 | `CMakeLists.txt` | Adds the sample source to the upstream `samples` target without editing `samples/` |
 
 ## Memory Footprint
@@ -264,6 +265,17 @@ Flagship all-in-one scene created with `b3vSystem_CreateForWorld`, uniting stone
 |---|---|
 | Click tool selector | Switch left-click between `Fireball`, `Wind Gust`, `Water Extinguish`, `Drop Crate + Debris`, `Drop Leaves`, and `SDF Raycast` |
 | Feature & overlay toggles | Adjust wind speed/direction, toggle `Cloth banners`, `Smoke fluid`, rain, updrafts, simulation, and thin-roof collider, and inspect SDF blocks, flames, particles, wind slices, pressure, Dual-Mask weights, and indoor calm zones |
+
+### Sky Vessel
+
+A storm-vortex flight sandbox uniting a central swirling updraft pillar (`b3v_windCylinder` + vortex global flow), 7 static floating islands (`120 m` to `360 m` radius) with sliding SDF/CFD leeward wind shadows, an articulated 6-sided skiff rigid body with adjustable front/rear ballast Center of Mass (`b3Body_SetMassData`) vs fixed `+0.52 m` aerodynamic neutral point, continuous wing-sail lift (`sin(2 * alpha)`), a telescoping lower-layer shear keel, two-layer wind streaks, CFD wind motes, and 3D aerodynamic force gizmos.
+
+| Control | Action |
+|---|---|
+| `W` / `S`, `A` / `D` | Pitch elevator (`S` climbs, `W` dives) and bank/roll |
+| `E` / `LMB`, `Shift` / `RMB`, `Space` | Deploy wing-sail tension, extend lower shear-keel, or emergency dump |
+| `L`, `T`, `G`, `R` | Toggle sail/keel latch, follow/orbit camera, 3D force gizmos, or reset to outer orbit |
+| `Ballast and Wind` / `Vortexel and Layers` | Shift front/rear weight (`0..500 kg`), tune outward/swirl wind and wing lift, switch `Vortexel CFD` vs `Analytic Reference`, and inspect CFD slices/SDF blocks |
 
 ## License
 
