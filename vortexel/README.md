@@ -212,7 +212,7 @@ Where most of the memory goes:
 
 ## Interactive Samples
 
-Build the `samples` target with `BOX3D_VORTEXEL=ON`, run the Box3D samples application, and open the **Vortexel** category. Each sample steps a `b3vSystem` focused on the camera pivot, runs with an 8-worker thread pool (`VortexelTaskPool`), renders shaded 3D geometry, particles, rain streaks, glowing HDR embers, flickering flame tongues tilted along wind vectors, and speed-colored wind slices from the public buffer views, draws a 3D cursor tool ring with live probe telemetry, and reports live `b3vSystemStats` in ImGui.
+Build the `samples` target with `BOX3D_VORTEXEL=ON`, run the Box3D samples application, and open the **Vortexel** category. Each sample steps a `b3vSystem` focused on the camera pivot, runs with an 8-worker hybrid spin-then-sleep thread pool (`VortexelTaskPool`), renders shaded 3D geometry, particles, rain streaks, glowing HDR embers, flickering flame tongues tilted along wind vectors, and batched speed-colored wind slices from the public buffer views, draws a 3D cursor tool ring with live probe telemetry, and reports live `b3vSystemStats` alongside an inline `Frametime` sparkline, per-stage table (`Turbulence`, `Physics`, `Thermal`, `Geometry`, `Bridge`, `Cloth/Smoke`, `Render`), and a multi-series `Vortexel Frame Time` `ImPlot` tab in the bottom Metrics drawer (`M`).
 
 ### Geometry SDF
 
