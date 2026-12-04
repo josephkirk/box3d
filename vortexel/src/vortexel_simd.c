@@ -7,8 +7,19 @@
 #include <math.h>
 #include <string.h>
 
-#if !defined( BOX3D_DISABLE_SIMD ) && ( defined( __x86_64__ ) || defined( _M_X64 ) || defined( __i386__ ) || defined( _M_IX86 ) )
+#if !defined( BOX3D_DISABLE_SIMD )
+#if defined( __x86_64__ ) || defined( _M_X64 ) || defined( __SSE2__ )
 #define B3V_HAS_X86_SIMD 1
+#elif defined( _M_IX86_FP )
+#if _M_IX86_FP >= 2
+#define B3V_HAS_X86_SIMD 1
+#endif
+#elif defined( __aarch64__ ) || defined( _M_ARM64 )
+#define B3V_HAS_NEON_SIMD 1
+#endif
+#endif
+
+#if defined( B3V_HAS_X86_SIMD )
 #if defined( _MSC_VER )
 #pragma warning( push, 0 )
 #include <immintrin.h>
@@ -17,8 +28,7 @@
 #else
 #include <emmintrin.h>
 #endif
-#elif !defined( BOX3D_DISABLE_SIMD ) && ( defined( __aarch64__ ) || defined( _M_ARM64 ) )
-#define B3V_HAS_NEON_SIMD 1
+#elif defined( B3V_HAS_NEON_SIMD )
 #include <arm_neon.h>
 #endif
 
