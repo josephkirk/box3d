@@ -2445,7 +2445,7 @@ static void Project( b3vTurbulence* t, PassContext* context )
 		int32_t coarseIterations = b3vMinInt( 16, t->def.pressureIterations / 2 );
 		if ( t->def.pressureIterations >= 25 )
 		{
-			cycles = b3vMaxInt( 2, ( t->def.pressureIterations + 11 ) / 12 );
+			cycles = b3vMaxInt( 2, 1 + ( t->def.pressureIterations - 1 ) / 12 );
 			smoothIterations = 2;
 			coarseIterations = 10;
 		}
