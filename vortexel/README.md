@@ -228,7 +228,7 @@ A wave height field, static hull buildings, a thin `0.1 m` pavilion roof (`kThin
 
 ### Wind Tunnel
 
-Cliff canyon walls, a hollow house enclosing an `IndoorVolume`, a rotating kinematic paddle that occludes wind, 18 lightweight dynamic Box3D rigid bodies in both open lanes and inside the house, and continuous leaf/mote tracers flowing through the tunnel.
+Cliff canyon walls, a hollow house enclosing an `IndoorVolume`, a rotating kinematic paddle that occludes wind, 18 lightweight dynamic Box3D rigid bodies in both open lanes and inside the house, two sample-only Verlet cloth banners (channel flag and indoor banner), and continuous leaf/mote tracers flowing through the tunnel.
 
 | Control | Action |
 |---|---|
@@ -238,10 +238,11 @@ Cliff canyon walls, a hollow house enclosing an `IndoorVolume`, a rotating kinem
 | `Cone Fan`, `Cylinder Vortex`, `Box Calm Zone`, `None` | Emitter presets |
 | `Wind arrows on slice`, `Pressure (red +, green -)`, `Injection mask`, `Slice height` | Slice visualizations |
 | `Emitters`, `Indoor volumes`, `Colliders`, `Draw radius` | Debug draw toggles and culling radius |
+| `Cloth banners` | Toggle sample-only Verlet cloth banners driven by `b3vTurbulence_SampleWindBatch` and Geometry colliders |
 
 ### Grass Fire and Debris
 
-A hilly height field covered by 19,600 grass nodes at `0.8 m` spacing (pre-ignited at launch), scattered rock hulls, resting autumn leaf drifts, rising glowing HDR fire embers carried downwind, pebbles, and a kinematic capsule sword.
+A hilly height field covered by 19,600 grass nodes at `0.8 m` spacing (pre-ignited at launch), scattered rock hulls, resting autumn leaf drifts, rising glowing HDR fire embers carried downwind, a rising sample-only 3D smoke cloud, pebbles, and a kinematic capsule sword.
 
 | Control | Action |
 |---|---|
@@ -251,17 +252,18 @@ A hilly height field covered by 19,600 grass nodes at `0.8 m` spacing (pre-ignit
 | `Regrow grass`, `Clear particles` | Reset thermal nodes or respawn pebbles and starter leaves |
 | `Wind speed`, `Wind direction` | Drive downwind fire spread, flame tilt, embers, and leaf scatter |
 | `Thermal nodes and flame tilt`, `Thermal links`, `Particles`, `Particle contacts`, `Colliders` | Render toggles plus `Wind arrows on slice` |
+| `Smoke fluid` | Toggle sample-only 3D semi-Lagrangian smoke cloud fed by burning thermal nodes and advected by turbulence |
 
 The panel counts thermal events read from `b3vThermal_GetEvents`.
 
 ### Vortexel Courtyard
 
-Flagship all-in-one scene created with `b3vSystem_CreateForWorld`, uniting stone windbreak walls, a thin-roofed hut enclosing an `IndoorVolume`, a spreading campfire releasing HDR embers and thermal updrafts, a courtyard grass patch, dynamic crates/barrels/planks, leaf drifts, a windmill paddle, and rain falling over the thin roof.
+Flagship all-in-one scene created with `b3vSystem_CreateForWorld`, uniting stone windbreak walls, a thin-roofed hut enclosing an `IndoorVolume`, a spreading campfire releasing HDR embers and thermal updrafts, a rising sample-only 3D smoke cloud, a courtyard grass patch, dynamic crates/barrels/planks, leaf drifts, a windmill paddle, sample-only Verlet cloth banners, and rain falling over the thin roof.
 
 | Control | Action |
 |---|---|
 | Click tool selector | Switch left-click between `Fireball`, `Wind Gust`, `Water Extinguish`, `Drop Crate + Debris`, `Drop Leaves`, and `SDF Raycast` |
-| Feature & overlay toggles | Adjust wind speed/direction, toggle rain/updrafts/simulation/thin-roof collider, and inspect SDF blocks, flames, particles, wind slices, pressure, Dual-Mask weights, and indoor calm zones |
+| Feature & overlay toggles | Adjust wind speed/direction, toggle `Cloth banners`, `Smoke fluid`, rain, updrafts, simulation, and thin-roof collider, and inspect SDF blocks, flames, particles, wind slices, pressure, Dual-Mask weights, and indoor calm zones |
 
 ## License
 
