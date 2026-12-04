@@ -416,10 +416,12 @@ struct SkyVesselConfig
 	float hullDragCoeff = 0.5f;
 	float sailLiftCoeff = 4.0f;
 	float sailDragCoeff = 0.9f;
-	float keelGripCoeff = 900.0f;
+	// The sail lift is perpendicular to the apparent wind, so its side force pushes to leeward. The keel and
+	// ballast resist that side force the way a sailboat keel and ballast keel do.
+	float keelGripCoeff = 3000.0f;
 	float keelDragCoeff = 0.4f;
-	float rightingTorque = 22000.0f;
-	float rollDampingTorque = 2200.0f;
+	float rightingTorque = 60000.0f;
+	float rollDampingTorque = 12000.0f;
 
 	float wingLiftCoeff = 18.0f;
 	float wingBaseCl = 0.85f;
@@ -427,7 +429,7 @@ struct SkyVesselConfig
 	float tailLiftRatio = 0.25f;
 	float elevatorAuthority = 0.45f;
 	float rollTorque = 3800.0f;
-	float bankYawCoeff = 1650.0f;
+	float rudderYawTorque = 1650.0f;
 };
 } // namespace
 
@@ -488,7 +490,7 @@ public:
 		m_visWingLift = b3Vec3_zero;
 		m_upperWind = b3Vec3_zero;
 		m_lowerWind = b3Vec3_zero;
-		m_smoothCamPos = { 178.0f, 52.0f, 12.0f };
+		m_smoothCamPos = { 208.8f, 49.2f, -8.8f };
 		m_time = 0.0f;
 		m_random = 0x51A7BEEFu;
 
@@ -580,8 +582,8 @@ public:
 		def.name = "sky vessel";
 		def.type = b3_dynamicBody;
 		def.position = { 200.0f, 45.0f, 0.0f };
-		def.rotation = b3MakeQuatFromAxisAngle( b3Vec3_axisY, 0.78539816f );
-		def.linearVelocity = { -12.0f, 0.0f, 18.0f };
+		def.rotation = b3MakeQuatFromAxisAngle( b3Vec3_axisY, 2.35619449f );
+		def.linearVelocity = { -14.0f, 0.0f, 16.0f };
 		def.linearDamping = 0.04f;
 		def.angularDamping = 2.2f;
 		def.enableSleep = false;
@@ -775,8 +777,9 @@ public:
 	void ResetVesselToOuterOrbit( bool keepLatched = true )
 	{
 		b3Pos spawnPos = { 200.0f, 45.0f, 0.0f };
-		b3Quat spawnQuat = b3MakeQuatFromAxisAngle( b3Vec3_axisY, 0.78539816f );
-		b3Vec3 spawnVel = { -12.0f, 0.0f, 18.0f };
+		// Bow toward -x +z, about 70 degrees off the true wind on a close-hauled tack, moving along the bow.
+		b3Quat spawnQuat = b3MakeQuatFromAxisAngle( b3Vec3_axisY, 2.35619449f );
+		b3Vec3 spawnVel = { -14.0f, 0.0f, 16.0f };
 
 		b3Body_SetTransform( m_vesselBodyId, spawnPos, spawnQuat );
 		b3Body_SetLinearVelocity( m_vesselBodyId, spawnVel );
@@ -790,7 +793,7 @@ public:
 		m_sailTension = 0.0f;
 		m_keelDeploy = 0.0f;
 		m_lastTackAngleRad = 0.78f;
-		m_smoothCamPos = { 178.0f, 52.0f, 12.0f };
+		m_smoothCamPos = { 208.8f, 49.2f, -8.8f };
 
 		if ( m_system != nullptr )
 		{
@@ -942,7 +945,9 @@ public:
 		b3Vec3 up = b3Normalize( b3RotateVector( quat, b3Vec3_axisY ) );
 		b3Vec3 right = b3Normalize( b3RotateVector( quat, b3Vec3_axisX ) );
 
-		b3Pos sailWorldPos = b3TransformWorldPoint( xform, { 0.0f, 0.55f, -0.10f } );
+		// Sail center of effort sits just aft of the keel center of lateral resistance (z = 0): mild weather
+		// helm, so the hull rounds up toward the wind instead of bearing away when the sail loads up.
+		b3Pos sailWorldPos = b3TransformWorldPoint( xform, { 0.0f, 0.55f, 0.05f } );
 		SampleTwoLayerWind( pos, sailWorldPos, &m_upperWind, &m_lowerWind );
 		m_visWind = m_upperWind;
 
@@ -986,7 +991,7 @@ public:
 				float tackEff = fmaxf( 0.0f, sinf( 2.0f * fabsf( alpha ) ) );
 				float signAlpha = alpha > 0.0f ? 1.0f : ( alpha < 0.0f ? -1.0f : 0.0f );
 				b3Vec3 rawDir = b3Add( b3MulSV( fabsf( sinf( alpha ) ), forward ),
-									   b3MulSV( -signAlpha * cosf( alpha ) * 0.40f, right ) );
+									   b3MulSV( signAlpha * cosf( alpha ), right ) );
 				b3Vec3 liftDir = b3LengthSquared( rawDir ) > 1.0e-6f ? b3Normalize( rawDir ) : forward;
 
 				float sailLiftMag = qDyn * m_cfg.sailLiftCoeff * tackEff * m_sailTension * 3.5f;
@@ -1017,7 +1022,7 @@ public:
 			b3Vec3 keelDrag =
 				b3MulSV( -forwardSlip * fabsf( forwardSlip ) * m_cfg.keelDragCoeff * m_keelDeploy, forward );
 
-			b3Pos keelWorldPos = b3TransformWorldPoint( xform, { 0.0f, -0.25f, 0.20f } );
+			b3Pos keelWorldPos = b3TransformWorldPoint( xform, { 0.0f, -0.25f, 0.0f } );
 			b3Body_ApplyForce( m_vesselBodyId, b3Add( keelGrip, keelDrag ), keelWorldPos, true );
 			m_visKeelGrip = keelGrip;
 		}
@@ -1054,9 +1059,10 @@ public:
 		b3Vec3 tailLift = b3MulSV( tailLiftMag, up );
 		b3Body_ApplyForce( m_vesselBodyId, tailLift, b3OffsetPos( pos, tailOffsetWorld ), true );
 
-		// Pilot roll and coupled bank-to-turn yaw.
+		// Pilot roll and rudder yaw: A/D rolls and turns toward the same side. Yaw follows the pilot input, not the
+		// heel, because the passive leeward heel from the sail must not steer the hull downwind.
 		b3Vec3 controlTorque = b3Add( b3MulSV( m_rollInput * m_cfg.rollTorque, forward ),
-									  b3MulSV( heelSin * m_cfg.bankYawCoeff, up ) );
+									  b3MulSV( -m_rollInput * m_cfg.rudderYawTorque, up ) );
 		b3Body_ApplyTorque( m_vesselBodyId, controlTorque, true );
 
 		// Soft altitude safety floor.
@@ -1233,7 +1239,7 @@ public:
 	void Step() override
 	{
 		bool willStep = ( m_context->pause == false || m_context->singleStep > 0 ) && m_context->hertz > 0.0f;
-		float dt = m_context->hertz > 0.0f ? b3MinFloat( 1.0f / m_context->hertz, 1.0f / 30.0f ) : ( 1.0f / 60.0f );
+		float dt = m_context->hertz > 0.0f ? 1.0f / m_context->hertz : 0.0f;
 
 		if ( willStep )
 		{
@@ -1243,14 +1249,14 @@ public:
 
 		Sample::Step();
 
-		if ( willStep )
+		if ( m_didStep && dt > 0.0f )
 		{
 			UpdateTelemetryAndEffects( dt );
 		}
 
 		if ( m_chaseCamera )
 		{
-			SyncChaseCamera( willStep ? dt : 0.0f );
+			SyncChaseCamera( m_didStep ? dt : 0.0f );
 		}
 
 		DrawTextLine( "%s | %s (%+.1f m/s) | Airspeed %.1f m/s | Alt %.1f m | Margin %+.2f m",

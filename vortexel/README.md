@@ -272,7 +272,7 @@ A storm-vortex flight sandbox uniting a central swirling updraft pillar (`b3v_wi
 
 | Control | Action |
 |---|---|
-| `W` / `S`, `A` / `D` | Pitch elevator (`S` climbs, `W` dives) and bank/roll |
+| `W` / `S`, `A` / `D` | Pitch elevator (`S` climbs, `W` dives), and roll with rudder yaw toward the same side |
 | `E` / `LMB`, `Shift` / `RMB`, `Space` | Deploy wing-sail tension, extend lower shear-keel, or emergency dump |
 | `L`, `T`, `G`, `R` | Toggle sail/keel latch, follow/orbit camera, 3D force gizmos, or reset to outer orbit |
 | `Ballast and Wind` / `Vortexel and Layers` | Shift front/rear weight (`0..500 kg`), tune outward/swirl wind and wing lift, switch `Vortexel CFD` vs `Analytic Reference`, and inspect CFD slices/SDF blocks |
