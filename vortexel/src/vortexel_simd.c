@@ -45,6 +45,10 @@ static bool QueryCpuidAvx2( void )
 bool b3vSimdHasAvx2( void )
 {
 #if defined( B3V_HAS_X86_SIMD )
+	if ( b3vSimdAvx2Compiled() == false )
+	{
+		return false;
+	}
 #if defined( _MSC_VER )
 	static volatile long s_cached = -1;
 	long cached = _InterlockedCompareExchange( &s_cached, -1, -1 );

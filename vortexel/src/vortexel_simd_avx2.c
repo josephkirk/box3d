@@ -17,6 +17,11 @@
 #include <math.h>
 #include <string.h>
 
+bool b3vSimdAvx2Compiled( void )
+{
+	return true;
+}
+
 static __m256 LoadEven8( const float* ptr )
 {
 	__m256 u0 = _mm256_loadu_ps( ptr );
@@ -352,6 +357,11 @@ int32_t b3vSimdRelaxRowRedBlackAvx2( float* pressure, const float* div, const ui
 }
 
 #else
+
+bool b3vSimdAvx2Compiled( void )
+{
+	return false;
+}
 
 void b3vSimdMaskWeightRowAvx2( uint8_t* cellFlags, float* injectionWeight, const uint8_t* staticFlags,
 							   const float* staticBaseWeight, const float* pressure, int32_t count, float invScale,

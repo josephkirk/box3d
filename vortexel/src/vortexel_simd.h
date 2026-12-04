@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+bool b3vSimdAvx2Compiled( void );
 bool b3vSimdHasAvx2( void );
 
 void b3vSimdMaskWeightRow( uint8_t* cellFlags, float* injectionWeight, const uint8_t* staticFlags,
