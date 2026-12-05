@@ -194,12 +194,23 @@ struct PointVessel
 	float H;
 };
 
+// What the local air (storm_sailer_air.h) adds to the storm wind at each foil, on the map plane (east, north), and
+// up at the wing. Zero where the local air is quiet, and in the predictions of the autopilot.
+struct LocalWind
+{
+	float sx = 0.0f, sy = 0.0f; // at the sail
+	float hx = 0.0f, hy = 0.0f; // at the hull
+	float kx = 0.0f, ky = 0.0f; // at the keel
+	float up = 0.0f;			// vertical wind at the wing
+};
+
 struct FoilState
 {
 	float x, y, vx, vy, head;
 	float sail, keel, kd, sheet;
 	bool man;
 	float sink; // depth of the sail below the top of the mixed layer (m)
+	LocalWind local = {};
 };
 
 struct FoilResult
@@ -212,9 +223,12 @@ struct FoilResult
 	bool kstall = false;
 };
 
+class LocalAir;
+
 float SheetOpt( float b );
 void ComputeFoils( const Storm& storm, const FoilState& s, FoilResult* out );
-void PointStep( const Storm& storm, PointVessel* v, float dt );
+// With the local air, a point inside its CFD window feels what the local air adds there, and rises or sinks with it.
+void PointStep( const Storm& storm, PointVessel* v, float dt, const LocalAir* air = nullptr );
 
 enum VesselState
 {
@@ -253,6 +267,8 @@ public:
 	float Heading() const;
 
 	Storm* storm = nullptr;
+	const LocalAir* air = nullptr; // the local air at the foils, or null for the storm wind alone
+	LocalWind local;
 	b3BodyId bodyId = b3_nullBodyId;
 	VesselState state = kDocked;
 	int dock = -1;
@@ -268,6 +284,11 @@ public:
 	bool apHas = false;
 	float apTimer = 0.0f;
 	float sail = 1.0f, keel = 1.0f, kd = 1.0f, sheet = 30.0f;
+	float kdLimit = 1.0f; // the winch shortens the keel line where rock is near the keel
+	float KeelDepth() const
+	{
+		return kd < kdLimit ? kd : kdLimit;
+	}
 	bool man = false;
 	ControlLevel level = kMedium;
 	FoilResult foil;

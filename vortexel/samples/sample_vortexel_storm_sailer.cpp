@@ -7,10 +7,17 @@
 // outer towers go off, sails in to a middle island, sets the inner towers, takes a lock through ring 1 and sails to
 // the Tree. Fly mode: the same storm, with the helm, the sail and the keel at one of three control levels.
 //
-// The vessel is a box3d rigid body at real scale (see storm_sailer_sim.h). The view draws the storm at 1:25, the
-// scale of the design demo, so the whole storm fits in the camera range: 15 km of storm is 600 m on screen, and the
-// vessel, the islands and the towers are drawn much larger than scale so that they can be seen.
+// The wind runs through Vortexel (see storm_sailer_air.h), as a prototype of the wind system of the game in
+// Designs/Tech/WindSimulation.md: the storm model is the world control and gives the base wind, each tornado tower is a
+// Vortexel wind volume with its updraft, and a Vortexel CFD grid moves with the vessel and lets the air flow round
+// the islands, the masts and the locks. The vessel queries the wind at its sail, its hull and its keel.
+//
+// Two box3d worlds: the vessel, the islands, the masts and the locks are at real scale in a world of their own, which
+// Vortexel reads. The view draws the storm at 1:25, the scale of the design demo, so the whole storm fits in the
+// camera range: 15 km of storm is 600 m on screen, and the vessel, the islands and the towers are drawn much larger
+// than scale so that they can be seen.
 
+#include "storm_sailer_air.h"
 #include "storm_sailer_sim.h"
 
 #include "gfx/draw.h"
@@ -35,6 +42,7 @@ constexpr int kBandN = 88;
 constexpr int kStreakCount = 1100;
 constexpr int kTrailMax = 800;
 constexpr int kSpeeds[4] = { 3, 6, 12, 24 };
+constexpr int kAirSpeedCap = 4;
 
 // Display point for a map point (x, y) at a display height.
 b3Pos P3( float x, float y, float lift )
@@ -154,7 +162,15 @@ public:
 
 		m_random = 0x5EED1234u;
 		BuildScenery();
-		m_vessel.Create( m_worldId, &m_storm );
+
+		b3WorldDef worldDef = b3DefaultWorldDef();
+		worldDef.gravity = { 0.0f, -9.81f, 0.0f };
+		m_simWorldId = b3CreateWorld( &worldDef );
+		m_vessel.Create( m_simWorldId, &m_storm );
+		if ( m_air.Create( m_simWorldId, &m_storm ) )
+		{
+			m_vessel.air = &m_air;
+		}
 		m_isleHeight.resize( m_storm.docks.size(), 0.0f );
 		for ( size_t i = 0; i < m_storm.docks.size(); ++i )
 		{
@@ -176,6 +192,9 @@ public:
 
 	~VortexelStormSailer() override
 	{
+		m_vessel.air = nullptr;
+		m_air.Destroy();
+		b3DestroyWorld( m_simWorldId );
 		m_camera->SetClip( 0.1f, Camera::kViewDistance );
 	}
 
@@ -483,6 +502,15 @@ public:
 	void PostWorld( float dt )
 	{
 		m_vessel.PostStep( dt );
+		if ( m_useAir )
+		{
+			// The storm moves on, moored or flying.
+			m_air.StepField( dt );
+		}
+		if ( m_vessel.state == kFly && m_useAir )
+		{
+			m_air.Step( m_vessel.X(), m_vessel.Y(), m_vessel.Altitude(), dt );
+		}
 		if ( m_mode == kFlyMode )
 		{
 			if ( m_vessel.state == kDocked && m_seen != m_vessel.dock )
@@ -522,26 +550,22 @@ public:
 		}
 
 		int scale = kSpeeds[m_speedIndex] * ( m_mode == kWatchMode && m_watch.Waiting() ? 3 : 1 );
+		// While the CFD grid runs, time goes no faster than x4: each step of the grid costs a few milliseconds.
+		m_airSlow = m_useAir && m_air.simulating && m_vessel.state == kFly && scale > kAirSpeedCap;
+		if ( m_airSlow )
+		{
+			scale = kAirSpeedCap;
+		}
 		int steps = willStep ? scale : 0;
 		float stormDt = 0.0f;
 		for ( int k = 0; k < steps; ++k )
 		{
 			PreWorld( dt );
-			if ( k < steps - 1 )
-			{
-				b3World_Step( m_worldId, dt, m_context->subStepCount );
-			}
-			else
-			{
-				Sample::Step();
-			}
+			b3World_Step( m_simWorldId, dt, m_context->subStepCount );
 			PostWorld( dt );
 			stormDt += dt;
 		}
-		if ( steps == 0 )
-		{
-			Sample::Step();
-		}
+		Sample::Step();
 
 		FrameUpdate( dt, stormDt, willStep );
 		DrawHud();
@@ -847,7 +871,8 @@ public:
 		char pill[48], msg[512];
 		Status( pill, sizeof( pill ), msg, sizeof( msg ) );
 		const Game& G = m_mode == kWatchMode ? m_watch.game : m_flyGame;
-		DrawTextLine( "%s | %s | Time x%d | %s view", m_mode == kWatchMode ? "Watch" : "Fly", pill, kSpeeds[m_speedIndex],
+		DrawTextLine( "%s | %s | Time x%d%s | %s view", m_mode == kWatchMode ? "Watch" : "Fly", pill,
+					  m_airSlow ? kAirSpeedCap : kSpeeds[m_speedIndex], m_airSlow ? " (local air)" : "",
 					  m_chase ? "chase" : "overview" );
 		DrawTextLine( "Wind %.0f %s | Grip %d%% | Height %d%% | Tree %.1f km | Keys %d + %d/2 | Outer spin %.1f", v.foil.W,
 					  EfClass( v.foil.W ), (int)( v.foil.f * 100.0f + 0.5f ), (int)( v.H * 100.0f + 0.5f ),
@@ -856,6 +881,14 @@ public:
 		{
 			DrawTextLine( "Lift/weight %.2f | Gain %+.0f m/s | Airspeed %.1f m/s | Altitude %.1f m | Wing CL %.2f", v.foil.LW,
 						  v.gain, v.foil.vf, v.Altitude(), v.wingCl );
+			if ( m_useAir && m_air.Valid() )
+			{
+				DrawTextLine( "Local air (Vortexel): %s | Updraft %+.1f m/s | Sail %+.1f m/s | Keel line %d%% | "
+							  "Step %.1f ms",
+							  m_air.simulating ? "CFD grid" : "storm field", v.local.up, LocalAlong( v.local.sx, v.local.sy ),
+							  (int)( v.KeelDepth() * 100.0f + 0.5f ),
+							  m_air.stepMs );
+			}
 		}
 		if ( m_mode == kFlyMode )
 		{
@@ -865,10 +898,18 @@ public:
 		}
 	}
 
+	// What the local air adds along the heading of the vessel: positive is a push forward.
+	float LocalAlong( float dx, float dy ) const
+	{
+		float h = m_vessel.Heading();
+		return dx * cosf( h ) + dy * sinf( h );
+	}
+
 	void Render() override
 	{
 		m_camera->SetDrawDistance( 4000.0f );
 		Sample::Render();
+		DrawAirWindow();
 		DrawSea();
 		DrawTreeAndTowers();
 		DrawIslandsAndLocks();
@@ -1081,7 +1122,7 @@ public:
 
 		if ( v.keel > 0.0f )
 		{
-			float depth = 0.4f + 0.6f * v.kd;
+			float depth = 0.4f + 0.6f * v.KeelDepth();
 			DrawRod( at( { 0.0f, -0.5f, 0.0f } ), at( { 0.0f, -10.5f * depth, 0.0f } ), 0.12f, line );
 			DrawCubeEx( { at( { 0.0f, -14.0f * depth, 0.0f } ), q }, { 0.3f, 7.0f, 3.2f }, Rgb( 0x2B3440u ), 0.2f, 0.5f, TRANSPARENT_SHADOW_FULL );
 			if ( v.state == kFly && v.foil.f > 0.45f )
@@ -1107,6 +1148,214 @@ public:
 		{
 			b3Pos endPoint = { ship.x, 9.0f, ship.z };
 			DrawLineEx( P3( t[2 * n - 2], t[2 * n - 1], 9.0f ), endPoint, trailColor, 2.0f, OVERLAY_THICKNESS_PIXELS, OVERLAY_OCCLUSION_DIM );
+		}
+	}
+
+	// The CFD window round the vessel in the view: its outline, and the local wind at hull level. Warm arrows rise,
+	// cool arrows sink.
+	void DrawAirWindow()
+	{
+		const Vessel& v = m_vessel;
+		if ( m_useAir == false || m_air.Valid() == false || v.state != kFly )
+		{
+			return;
+		}
+		b3Pos ship = ShipDisplayPos();
+		float lift = ship.y - 3.0f, x0 = v.X(), y0 = v.Y(), half = LocalAir::kHalfWidth;
+		Vec4 edge = m_air.simulating ? Rgb( 0x7FE3D4u, 0.9f ) : Rgb( 0x8796A5u, 0.35f );
+		b3Pos c[4] = { P3( x0 - half, y0 - half, lift ), P3( x0 + half, y0 - half, lift ),
+					   P3( x0 + half, y0 + half, lift ), P3( x0 - half, y0 + half, lift ) };
+		for ( int i = 0; i < 4; ++i )
+		{
+			DrawLineEx( c[i], c[( i + 1 ) % 4], edge, 1.5f, OVERLAY_THICKNESS_PIXELS, OVERLAY_OCCLUSION_DIM );
+		}
+		if ( m_air.simulating == false )
+		{
+			return;
+		}
+		constexpr int kArrows = 9;
+		float alt = v.Altitude();
+		for ( int j = 0; j < kArrows; ++j )
+		{
+			for ( int i = 0; i < kArrows; ++i )
+			{
+				float x = x0 + ( ( (float)i + 0.5f ) / kArrows * 2.0f - 1.0f ) * half;
+				float y = y0 + ( ( (float)j + 0.5f ) / kArrows * 2.0f - 1.0f ) * half;
+				if ( m_air.Distance( x, y, alt ) < 0.0f )
+				{
+					continue;
+				}
+				WindSample o;
+				m_storm.WindAt( x, y, &o );
+				float dx, dy, dz;
+				m_air.Deviation( x, y, alt, &dx, &dy, &dz );
+				float wx = o.ux + dx, wy = o.uy + dy;
+				float k = Clamp( dz / 6.0f, -1.0f, 1.0f );
+				Vec4 color = k >= 0.0f ? MakeVec4( 0.6f + 0.4f * k, 0.6f - 0.05f * k, 0.6f - 0.4f * k, 0.9f )
+									   : MakeVec4( 0.6f + 0.35f * k, 0.6f + 0.1f * k, 0.6f - 0.4f * k, 0.9f );
+				b3Pos a = P3( x, y, lift );
+				b3Pos b = P3( x + wx * 4.0f, y + wy * 4.0f, lift + dz * 0.4f );
+				DrawLineEx( a, b, Brighten( color, 1.4f ), 2.0f, OVERLAY_THICKNESS_PIXELS, OVERLAY_OCCLUSION_DIM );
+			}
+		}
+	}
+
+	// A slice of the CFD window in the panel: top view at hull level, or a side view along the heading. The colour is
+	// the vertical wind, the arrows are what the local air adds to the storm wind, and dark cells are rock.
+	void DrawAirSlice()
+	{
+		const Vessel& v = m_vessel;
+		bool side = m_slice == 1;
+		constexpr int kN = 32;
+		int rows = side ? 13 : kN;
+		float width = 15.0f * ImGui::GetFontSize(), cell = width / kN, height = cell * (float)rows;
+		ImVec2 p0 = ImGui::GetCursorScreenPos();
+		ImDrawList* dl = ImGui::GetWindowDrawList();
+		float half = LocalAir::kHalfWidth, x0 = v.X(), y0 = v.Y(), alt = v.Altitude(), head = v.Heading();
+		float hx = cosf( head ), hy = sinf( head );
+		float vertical = LocalAir::kHalfHeight;
+
+		auto point = [&]( int i, int j, float* x, float* y, float* h ) {
+			float u = ( ( (float)i + 0.5f ) / kN * 2.0f - 1.0f ) * half;
+			if ( side )
+			{
+				*x = x0 + u * hx;
+				*y = y0 + u * hy;
+				*h = alt + ( 1.0f - ( (float)j + 0.5f ) / (float)rows * 2.0f ) * vertical;
+			}
+			else
+			{
+				*x = x0 + u;
+				*y = y0 + ( 1.0f - ( (float)j + 0.5f ) / (float)rows * 2.0f ) * half;
+				*h = alt;
+			}
+		};
+
+		for ( int j = 0; j < rows; ++j )
+		{
+			for ( int i = 0; i < kN; ++i )
+			{
+				float x, y, h;
+				point( i, j, &x, &y, &h );
+				ImVec2 a = ImVec2( p0.x + (float)i * cell, p0.y + (float)j * cell );
+				ImU32 fill;
+				if ( m_air.Distance( x, y, h ) < 0.0f )
+				{
+					fill = IM_COL32( 92, 80, 66, 255 );
+				}
+				else
+				{
+					float dx, dy, dz;
+					m_air.Deviation( x, y, h, &dx, &dy, &dz );
+					float k = Clamp( dz / 6.0f, -1.0f, 1.0f ), t = fabsf( k );
+					int r = (int)( 34.0f + t * ( k > 0.0f ? 221.0f : 36.0f ) );
+					int g = (int)( 46.0f + t * ( k > 0.0f ? 104.0f : 94.0f ) );
+					int b = (int)( 58.0f + t * ( k > 0.0f ? 2.0f : 197.0f ) );
+					fill = IM_COL32( r, g, b, 255 );
+				}
+				dl->AddRectFilled( a, ImVec2( a.x + cell + 0.5f, a.y + cell + 0.5f ), fill );
+			}
+		}
+		for ( int j = 1; j < rows; j += 2 )
+		{
+			for ( int i = 1; i < kN; i += 2 )
+			{
+				float x, y, h;
+				point( i, j, &x, &y, &h );
+				if ( m_air.Distance( x, y, h ) < 0.0f )
+				{
+					continue;
+				}
+				float dx, dy, dz;
+				m_air.Deviation( x, y, h, &dx, &dy, &dz );
+				float px = side ? dx * hx + dy * hy : dx, py = side ? dz : dy;
+				float scale = 2.0f * cell / 10.0f; // 10 m/s spans two cells
+				ImVec2 a = ImVec2( p0.x + ( (float)i + 0.5f ) * cell, p0.y + ( (float)j + 0.5f ) * cell );
+				ImVec2 b = ImVec2( a.x + px * scale, a.y - py * scale );
+				dl->AddLine( a, b, IM_COL32( 230, 238, 241, 220 ), 1.5f );
+				dl->AddCircleFilled( b, 1.8f, IM_COL32( 230, 238, 241, 220 ) );
+			}
+		}
+		ImVec2 c = ImVec2( p0.x + 0.5f * width, p0.y + 0.5f * height );
+		if ( side )
+		{
+			dl->AddLine( ImVec2( p0.x, c.y ), ImVec2( p0.x + width, c.y ), IM_COL32( 242, 180, 65, 120 ), 1.0f );
+			dl->AddTriangleFilled( ImVec2( c.x + 7.0f, c.y ), ImVec2( c.x - 5.0f, c.y - 4.0f ),
+								   ImVec2( c.x - 5.0f, c.y + 4.0f ), IM_COL32( 242, 180, 65, 255 ) );
+		}
+		else
+		{
+			auto rot = [&]( float fx, float fy ) {
+				return ImVec2( c.x + fx * hx - fy * hy, c.y - ( fx * hy + fy * hx ) );
+			};
+			dl->AddTriangleFilled( rot( 8.0f, 0.0f ), rot( -5.0f, 4.5f ), rot( -5.0f, -4.5f ),
+								   IM_COL32( 242, 180, 65, 255 ) );
+		}
+		dl->AddRect( p0, ImVec2( p0.x + width, p0.y + height ), IM_COL32( 14, 24, 32, 255 ) );
+		ImGui::Dummy( ImVec2( width, height ) );
+	}
+
+	void DrawAirPanel()
+	{
+		ImGui::SeparatorText( "Local air (Vortexel)" );
+		if ( m_air.Valid() == false )
+		{
+			ImGui::TextWrapped( "Vortexel could not start. The vessel flies in the storm wind alone." );
+			return;
+		}
+		if ( ImGui::Checkbox( "Use the local air", &m_useAir ) )
+		{
+			m_vessel.air = m_useAir ? &m_air : nullptr;
+			if ( m_useAir )
+			{
+				m_air.RequestWarmup();
+			}
+			m_vessel.local = LocalWind();
+		}
+		const Vessel& v = m_vessel;
+		if ( m_useAir == false )
+		{
+			ImGui::TextWrapped( "Off: the vessel flies in the storm wind alone, as in the design demo." );
+			return;
+		}
+		ImGui::Text( "Storm field %dx%d cells of %.0f m, sampled each second in %.1f ms", LocalAir::kFieldCells,
+					 LocalAir::kFieldCells, LocalAir::kFieldCell, m_air.fieldMs );
+		if ( v.state != kFly )
+		{
+			ImGui::TextWrapped( "The window sleeps while the vessel is moored. It wakes at cast-off." );
+			return;
+		}
+		if ( m_air.nearSolid < 0.0f )
+		{
+			ImGui::Text( "%s | Over an island or a volume", m_air.simulating ? "CFD grid running" : "Grid asleep" );
+		}
+		else
+		{
+			ImGui::Text( "%s | Nearest island, mast or volume %.0f m",
+						 m_air.simulating ? "CFD grid running" : "Grid asleep", m_air.nearSolid );
+		}
+		ImGui::Text( "Updraft %+.1f m/s | Sail %+.1f m/s | Keel line %d%%", v.local.up,
+					 LocalAlong( v.local.sx, v.local.sy ), (int)( v.KeelDepth() * 100.0f + 0.5f ) );
+		ImGui::Text( "Step %.2f ms (distance field %.2f, flow %.2f)", m_air.stepMs, m_air.geometryMs,
+					 m_air.turbulenceMs );
+		if ( m_airSlow )
+		{
+			ImGui::TextColored( ImVec4( 0.95f, 0.71f, 0.25f, 1.0f ), "Time held at x%d while the grid runs",
+								kAirSpeedCap );
+		}
+		ImGui::RadioButton( "Top, hull level", &m_slice, 0 );
+		ImGui::SameLine();
+		ImGui::RadioButton( "Side, along the heading", &m_slice, 1 );
+		if ( m_air.simulating )
+		{
+			DrawAirSlice();
+			ImGui::TextColored( ImVec4( 1.0f, 0.59f, 0.24f, 1.0f ), "Updraft" );
+			ImGui::SameLine();
+			ImGui::TextColored( ImVec4( 0.27f, 0.55f, 1.0f, 1.0f ), "Downdraft" );
+			ImGui::SameLine();
+			ImGui::TextColored( ImVec4( 0.62f, 0.55f, 0.47f, 1.0f ), "Rock" );
+			ImGui::SameLine();
+			ImGui::TextUnformatted( "Arrows: local change" );
 		}
 	}
 
@@ -1373,6 +1622,8 @@ public:
 			}
 		}
 
+		DrawAirPanel();
+
 		ImGui::SeparatorText( "Map" );
 		DrawMinimap();
 		ImGui::TextColored( ImVec4( 0.55f, 0.95f, 1.0f, 1.0f ), "Open air" );
@@ -1397,6 +1648,11 @@ public:
 
 private:
 	Storm m_storm;
+	b3WorldId m_simWorldId = b3_nullWorldId;
+	LocalAir m_air;
+	bool m_useAir = true;
+	bool m_airSlow = false;
+	int m_slice = 0;
 	Vessel m_vessel;
 	Watch m_watch;
 	Game m_flyGame;

@@ -3,6 +3,8 @@
 
 #include "storm_sailer_sim.h"
 
+#include "storm_sailer_air.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -698,11 +700,11 @@ void ComputeFoils( const Storm& storm, const FoilState& s, FoilResult* out )
 	// The storm wind slows with depth in the mixed layer: the keel is in slower, denser air than the sail.
 	float fs = storm.DepthFrac( o.W, sink );
 	float ks = 1.0f - ( 1.0f - p.slow ) * fs;
-	float sx = o.ux * ks, sy = o.uy * ks;
+	float sx = o.ux * ks + s.local.sx, sy = o.uy * ks + s.local.sy;
 	float fk = storm.DepthFrac( o.W, sink + p.hullDepth + ( p.reach - p.hullDepth ) * s.kd );
-	float kl = 1.0f - ( 1.0f - p.slow ) * fk, klx = o.ux * kl, kly = o.uy * kl;
+	float kl = 1.0f - ( 1.0f - p.slow ) * fk, klx = o.ux * kl + s.local.kx, kly = o.uy * kl + s.local.ky;
 	float fh = storm.DepthFrac( o.W, sink + p.hullDepth );
-	float kh = 1.0f - ( 1.0f - p.slow ) * fh, whx = o.ux * kh, why = o.uy * kh;
+	float kh = 1.0f - ( 1.0f - p.slow ) * fh, whx = o.ux * kh + s.local.hx, why = o.uy * kh + s.local.hy;
 
 	// Sail. Its lift is perpendicular to the apparent wind.
 	float ax = sx - s.vx, ay = sy - s.vy, an = hypotf( ax, ay );
@@ -780,11 +782,19 @@ void ComputeFoils( const Storm& storm, const FoilState& s, FoilResult* out )
 
 // The point-mass model of the autopilot. The wing holds flight level while the trim has the travel for it. Past
 // that the vessel sinks until the angle of the air flow makes up the lift, and past the stall it falls.
-void PointStep( const Storm& storm, PointVessel* v, float dt )
+void PointStep( const Storm& storm, PointVessel* v, float dt, const LocalAir* air )
 {
 	const VesselSpec& p = storm.spec;
 	const float level = Vessel::kFlightLevel;
 	FoilState s = { v->x, v->y, v->vx, v->vy, v->head, v->sail, v->keel, v->kd, v->sheet, v->man, level - v->z };
+	// The query holds over the whole storm: the window where it runs, the storm field and the volumes elsewhere.
+	if ( air != nullptr )
+	{
+		float dx, dy;
+		air->Deviation( v->x, v->y, v->z, &dx, &dy, &s.local.up );
+		s.local.sx = s.local.hx = s.local.kx = dx;
+		s.local.sy = s.local.hy = s.local.ky = dy;
+	}
 	FoilResult r;
 	ComputeFoils( storm, s, &r );
 	float hx = cosf( v->head ), hy = sinf( v->head );
@@ -825,6 +835,10 @@ void PointStep( const Storm& storm, PointVessel* v, float dt )
 	else
 	{
 		dz = -10.0f;
+	}
+	if ( v->grace <= 0.0f )
+	{
+		dz += s.local.up; // the wing flies in the air: it rises and sinks with it
 	}
 	v->z = fminf( level, v->z + dz * dt );
 	v->H = Clamp( v->z / level, 0.0f, 1.0f );
@@ -908,6 +922,7 @@ void Vessel::ToDock( int dockIndex )
 	const Dock& d = storm->docks[dockIndex];
 	state = kDocked;
 	dock = dockIndex;
+	kdLimit = 1.0f;
 	last = dockIndex;
 	away = false;
 	H = 1.0f;
@@ -942,6 +957,7 @@ void Vessel::CastOff()
 	}
 	state = kFly;
 	dock = -1;
+	kdLimit = 1.0f;
 	away = false;
 	grace = 25.0f;
 	apHas = false;
@@ -974,12 +990,37 @@ void Vessel::PreStep( float dt )
 	float hx = cosf( head ), hy = sinf( head );
 	float sink = kFlightLevel - alt; // the sail is at the top of the mixed layer at flight level
 
-	FoilState s = { x, y, vx, vy, head, sail, keel, kd, sheet, man, sink };
+	// The local air at each foil: the sail over the hull, the keel below it on its line. Where rock comes within
+	// 5 m of the keel, the winch takes the line in.
+	local = LocalWind();
+	float keelDrop = p.reach - p.hullDepth;
+	if ( air != nullptr )
+	{
+		float clearance = air->Distance( x, y, alt - keelDrop * KeelDepth() );
+		if ( clearance < 5.0f )
+		{
+			kdLimit = fmaxf( 0.0f, kdLimit - 0.8f * dt );
+		}
+		else if ( clearance > 7.0f )
+		{
+			kdLimit = fminf( 1.0f, kdLimit + 0.3f * dt );
+		}
+		float dz;
+		air->Deviation( x, y, alt + p.hullDepth, &local.sx, &local.sy, &dz );
+		air->Deviation( x, y, alt, &local.hx, &local.hy, &local.up );
+		air->Deviation( x, y, alt - keelDrop * KeelDepth(), &local.kx, &local.ky, &dz );
+	}
+	else
+	{
+		kdLimit = 1.0f; // without the local air there is no rock for the winch to avoid
+	}
+	FoilState s = { x, y, vx, vy, head, sail, keel, KeelDepth(), sheet, man, sink, local };
 	ComputeFoils( *storm, s, &foil );
 
 	// Wing at hull level, in the vertical plane of the hull. A trim tab sets the wing incidence within its travel
 	// to hold flight level. The angle of attack is the incidence plus the angle of the air flow, so a sinking
-	// vessel meets the air from below and gains lift up to the stall.
+	// vessel meets the air from below and gains lift up to the stall. An updraft does the same: the flow angle is
+	// taken against the air, not the ground.
 	float weight = p.mass * 9.81f;
 	float vf = foil.vf;
 	float wingFwd = 0.0f, wingUp = 0.0f;
@@ -987,9 +1028,10 @@ void Vessel::PreStep( float dt )
 	wingCl = 0.0f;
 	if ( vf > 0.5f )
 	{
-		float spd2 = vf * vf + vUp * vUp, spd = sqrtf( spd2 );
+		float wUp = vUp - local.up; // vertical speed through the air
+		float spd2 = vf * vf + wUp * wUp, spd = sqrtf( spd2 );
 		float q = 0.5f * p.rho * p.wingArea * spd2;
-		float gamma = atan2f( -vUp, vf );
+		float gamma = atan2f( -wUp, vf );
 		float want = p.mass * ( 9.81f + 0.6f * ( kFlightLevel - alt ) - 1.2f * vUp );
 		float inc = Clamp( fmaxf( want, 0.0f ) / q / clAlpha - gamma, -0.1f, p.wingClMax / clAlpha );
 		float alpha = inc + gamma;
@@ -1005,14 +1047,15 @@ void Vessel::PreStep( float dt )
 			CDx = 1.98f * sinf( alpha ) * sinf( alpha ) * blend;
 		}
 		float CD = p.wingCd0 + CL * CL / ( kPi * p.wingE * p.wingAspect ) + CDx;
-		// Lift is perpendicular to the flow (-vf, -vUp), drag is along it.
-		wingFwd = q * ( CL * -vUp - CD * vf ) / spd;
-		wingUp = q * ( CL * vf - CD * vUp ) / spd;
+		// Lift is perpendicular to the flow (-vf, -wUp), drag is along it.
+		wingFwd = q * ( CL * -wUp - CD * vf ) / spd;
+		wingUp = q * ( CL * vf - CD * wUp ) / spd;
 		wingCl = CL;
 	}
 	else
 	{
-		wingUp = -0.5f * p.rho * p.wingArea * 1.2f * vUp * fabsf( vUp );
+		float wUp = vUp - local.up;
+		wingUp = -0.5f * p.rho * p.wingArea * 1.2f * wUp * fabsf( wUp );
 	}
 
 	// For the first 25 s after cast-off the dock tow line holds the vessel up while it builds speed. It pulls only up.
@@ -1135,7 +1178,7 @@ void Vessel::Steer( float tx, float ty, float keepR, float dt )
 		s.H = H;
 		for ( int k = 0; k < 40; ++k )
 		{
-			PointStep( *storm, &s, 0.3f );
+			PointStep( *storm, &s, 0.3f, air );
 		}
 		float prog = d0 - hypotf( tx - s.x, ty - s.y );
 		float score = prog + 900.0f * fminf( 0.0f, s.H - 0.55f ) + 60.0f * ( s.H - H );

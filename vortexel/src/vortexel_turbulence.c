@@ -86,6 +86,8 @@ struct b3vTurbulence
 	int32_t occlusionPerCell;
 	float time;
 	int64_t byteCount;
+	b3vAtmosphereGrid atmosphere;
+	bool hasAtmosphere;
 	bool allocated;
 	bool enabled;
 	bool hasOrigin;
@@ -635,12 +637,56 @@ static bool IsOccludedPosition( const b3vTurbulence* t, b3Vec3 p )
 	return t->def.geometry != NULL && b3vGeometry_IsOccludedAt( t->def.geometry, p );
 }
 
+// Trilinear sample of a gridded atmosphere, clamped at its edges.
+static b3Vec3 SampleAtmosphereGrid( const b3vAtmosphereGrid* g, b3Vec3 p )
+{
+	float inv = 1.0f / g->cellSize;
+	float q[3] = { ( p.x - g->origin.x ) * inv, ( p.y - g->origin.y ) * inv, ( p.z - g->origin.z ) * inv };
+	int32_t counts[3] = { g->countX, g->countY, g->countZ };
+	int32_t i0[3], i1[3];
+	float s[3];
+	for ( int32_t a = 0; a < 3; ++a )
+	{
+		float c = q[a];
+		float hi = (float)( counts[a] - 1 );
+		c = c > 0.0f ? ( c < hi ? c : hi ) : 0.0f;
+		int32_t i = (int32_t)c;
+		i0[a] = i;
+		i1[a] = i + 1 < counts[a] ? i + 1 : i;
+		s[a] = c - (float)i;
+	}
+	b3Vec3 result = b3Vec3_zero;
+	for ( int32_t k = 0; k < 8; ++k )
+	{
+		int32_t x = ( k & 1 ) ? i1[0] : i0[0];
+		int32_t y = ( k & 2 ) ? i1[1] : i0[1];
+		int32_t z = ( k & 4 ) ? i1[2] : i0[2];
+		float w = ( ( k & 1 ) ? s[0] : 1.0f - s[0] ) * ( ( k & 2 ) ? s[1] : 1.0f - s[1] ) *
+				  ( ( k & 4 ) ? s[2] : 1.0f - s[2] );
+		if ( w > 0.0f )
+		{
+			result = b3MulAdd( result, w, g->velocity[x + counts[0] * ( y + counts[1] * z )] );
+		}
+	}
+	return result;
+}
+
+// Atmospheric wind: the global wind plus the gridded atmosphere.
+static b3Vec3 Atmosphere( const b3vTurbulence* t, b3Vec3 p )
+{
+	if ( t->hasAtmosphere == false )
+	{
+		return t->def.globalWind;
+	}
+	return b3Add( t->def.globalWind, SampleAtmosphereGrid( &t->atmosphere, p ) );
+}
+
 // Fallback wind of Section 10.8: attenuated atmosphere under the occlusion masks, plus emitters.
 static b3Vec3 FallbackWind( const b3vTurbulence* t, b3Vec3 p )
 {
 	bool occluded = IsOccludedPosition( t, p );
 
-	b3Vec3 atmosphere = b3MulSV( t->def.fallbackAttenuation * ( 1.0f - IndoorWeight( t, p ) ), t->def.globalWind );
+	b3Vec3 atmosphere = b3MulSV( t->def.fallbackAttenuation * ( 1.0f - IndoorWeight( t, p ) ), Atmosphere( t, p ) );
 	if ( occluded )
 	{
 		atmosphere = b3Vec3_zero;
@@ -660,7 +706,7 @@ static b3Vec3 FallbackWind( const b3vTurbulence* t, b3Vec3 p )
 // calm zones. The emitters that the grid already carries are left out.
 static b3Vec3 BoundaryWind( const b3vTurbulence* t, b3Vec3 p, const b3AABB* gridBounds )
 {
-	b3Vec3 atmosphere = b3MulSV( 1.0f - IndoorWeight( t, p ), t->def.globalWind );
+	b3Vec3 atmosphere = b3MulSV( 1.0f - IndoorWeight( t, p ), Atmosphere( t, p ) );
 
 	float calm = 1.0f;
 	b3Vec3 emitters = b3vEmitterRegistry_Evaluate( t->registry, p, t->time, t->def.fallbackRangeScale, 0u, gridBounds,
@@ -1048,12 +1094,57 @@ static void MaskTask( int32_t startRow, int32_t endRow, int32_t workerIndex, voi
 	}
 }
 
+// Relaxation toward a gridded atmosphere: the same rule as GlobalWindTask with a target sampled at each face.
+static void AtmosphereGridRows( b3vTurbulence* t, int32_t axis, float rateDt, int32_t startRow, int32_t endRow )
+{
+	int32_t nx = t->cells[0];
+	int32_t ny = t->cells[1];
+	int32_t dimX = t->faceDims[axis][0];
+	int32_t dimY = t->faceDims[axis][1];
+	float* faces = t->faces[axis];
+	const uint8_t* flags = t->cellFlags;
+	const float* weights = t->injectionWeight;
+
+	for ( int32_t r = startRow; r < endRow; ++r )
+	{
+		int32_t y = r % dimY;
+		int32_t z = r / dimY;
+		for ( int32_t x = 0; x < dimX; ++x )
+		{
+			int32_t index[3] = { x, y, z };
+			int32_t a = index[axis];
+			int32_t hiIndex[3] = { x, y, z };
+			int32_t loIndex[3] = { x, y, z };
+			loIndex[axis] = a - 1;
+			int32_t lo = a > 0 ? loIndex[0] + nx * ( loIndex[1] + ny * loIndex[2] ) : -1;
+			int32_t hi = a < t->cells[axis] ? hiIndex[0] + nx * ( hiIndex[1] + ny * hiIndex[2] ) : -1;
+			if ( ( lo >= 0 && ( flags[lo] & B3V_CELL_SOLID ) != 0u ) ||
+				 ( hi >= 0 && ( flags[hi] & B3V_CELL_SOLID ) != 0u ) )
+			{
+				continue;
+			}
+			float weight =
+				lo >= 0 && hi >= 0 ? 0.5f * ( weights[lo] + weights[hi] ) : ( lo < 0 ? weights[hi] : weights[lo] );
+			float alpha = b3vSaturate( rateDt * weight );
+			b3Vec3 p = GridToLocal( t, FaceGridPosition( axis, index ) );
+			float target = Component( Atmosphere( t, p ), axis );
+			int32_t f = r * dimX + x;
+			faces[f] += alpha * ( target - faces[f] );
+		}
+	}
+}
+
 static void GlobalWindTask( int32_t startRow, int32_t endRow, int32_t workerIndex, void* taskContext )
 {
 	B3V_UNUSED( workerIndex );
 	PassContext* context = (PassContext*)taskContext;
 	b3vTurbulence* t = context->turbulence;
 	int32_t axis = context->axis;
+	if ( t->hasAtmosphere )
+	{
+		AtmosphereGridRows( t, axis, t->def.injectionRate * context->timeStep, startRow, endRow );
+		return;
+	}
 	float target = Component( t->def.globalWind, axis );
 	float rateDt = t->def.injectionRate * context->timeStep;
 	int32_t nx = t->cells[0];
@@ -2556,7 +2647,29 @@ static void Simulate( b3vTurbulence* t, b3Pos focus, float timeStep )
 	context.timeStep = timeStep;
 	context.factor = 1.0f / ( 1.0f + t->def.velocityDamping * timeStep );
 	context.invCellSize = 1.0f / t->def.cellSize;
-	float windSpeed = b3vMaxFloat( b3Length( t->def.globalWind ), t->def.minMaskWindSpeed );
+	// The pressure mask normalizes by the atmospheric wind speed. A gridded atmosphere uses its root mean square over
+	// the domain (a 9 x 9 x 9 lattice), not one point, which could sit in a calm eye of the field.
+	float atmosphereSpeed = b3Length( t->def.globalWind );
+	if ( t->hasAtmosphere )
+	{
+		float sum = 0.0f;
+		for ( int32_t k = 0; k < 9; ++k )
+		{
+			for ( int32_t j = 0; j < 9; ++j )
+			{
+				for ( int32_t i = 0; i < 9; ++i )
+				{
+					b3Vec3 g = { (float)t->cells[0] * ( (float)i + 0.5f ) / 9.0f,
+								 (float)t->cells[1] * ( (float)j + 0.5f ) / 9.0f,
+								 (float)t->cells[2] * ( (float)k + 0.5f ) / 9.0f };
+					b3Vec3 a = Atmosphere( t, GridToLocal( t, g ) );
+					sum += b3Dot( a, a );
+				}
+			}
+		}
+		atmosphereSpeed = sqrtf( sum / 729.0f );
+	}
+	float windSpeed = b3vMaxFloat( atmosphereSpeed, t->def.minMaskWindSpeed );
 	context.invMaskWindSpeed = 1.0f / ( t->def.cellSize * windSpeed );
 	if ( t->indoorCount > 0 )
 	{
@@ -2673,6 +2786,35 @@ void b3vTurbulence_SetGlobalWind( b3vTurbulence* turbulence, b3Vec3 wind )
 b3Vec3 b3vTurbulence_GetGlobalWind( const b3vTurbulence* turbulence )
 {
 	return turbulence->def.globalWind;
+}
+
+bool b3vTurbulence_SetAtmosphereGrid( b3vTurbulence* turbulence, const b3vAtmosphereGrid* grid )
+{
+	if ( turbulence == NULL )
+	{
+		return false;
+	}
+	turbulence->hasAtmosphere = false;
+	memset( &turbulence->atmosphere, 0, sizeof( turbulence->atmosphere ) );
+	if ( grid == NULL )
+	{
+		return true;
+	}
+	if ( grid->velocity == NULL || grid->countX < 1 || grid->countY < 1 || grid->countZ < 1 ||
+		 !( grid->cellSize > 0.0f ) || isfinite( grid->cellSize ) == false ||
+		 isfinite( 1.0f / grid->cellSize ) == false || isfinite( grid->origin.x ) == false ||
+		 isfinite( grid->origin.y ) == false || isfinite( grid->origin.z ) == false )
+	{
+		return false;
+	}
+	turbulence->atmosphere = *grid;
+	turbulence->hasAtmosphere = true;
+	return true;
+}
+
+b3Vec3 b3vTurbulence_SampleAtmosphere( const b3vTurbulence* turbulence, b3Vec3 localPosition )
+{
+	return Atmosphere( turbulence, localPosition );
 }
 
 void b3vTurbulence_EnableSimulation( b3vTurbulence* turbulence, bool flag )

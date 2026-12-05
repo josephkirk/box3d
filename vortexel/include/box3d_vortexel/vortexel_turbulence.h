@@ -53,6 +53,27 @@ typedef struct b3vWindEmitterDef
 	int32_t internalValue;
 } b3vWindEmitterDef;
 
+/// Gridded atmosphere: a wind field over a region of the world, for example the world control field of the game (a
+/// storm, the weather of a region). With it the module covers the whole world: the grid simulates the air near the
+/// focus, and everywhere else the wind is this field plus the emitters, blended at the grid edge. Cell-centered
+/// velocities in anchor space, index x + countX * (y + countY * z). It is sampled trilinearly, clamped at its edges,
+/// and added to the global wind wherever the module uses atmospheric wind: the injection target of every face, the
+/// inflow of the domain boundary and the fallback outside the grid. The module keeps the pointer: the data must stay
+/// valid until the grid is replaced or cleared, and must not change during b3vTurbulence_Step.
+typedef struct b3vAtmosphereGrid
+{
+	/// Cell-centered velocities in m/s, indexed x + countX * (y + countY * z). The caller keeps the array alive and
+	/// unmoved while the grid is set.
+	const b3Vec3* velocity;
+	/// Cell counts along each axis, at least 1.
+	int32_t countX;
+	int32_t countY;
+	int32_t countZ;
+	/// Anchor-space center of cell (0, 0, 0).
+	b3Vec3 origin;
+	float cellSize;
+} b3vAtmosphereGrid;
+
 /// Oriented box that suppresses atmospheric wind (world position).
 typedef struct b3vIndoorVolumeDef
 {
@@ -205,6 +226,12 @@ B3V_API void b3vTurbulence_Step( b3vTurbulence* turbulence, b3Pos focus, float t
 
 B3V_API void b3vTurbulence_SetGlobalWind( b3vTurbulence* turbulence, b3Vec3 wind );
 B3V_API b3Vec3 b3vTurbulence_GetGlobalWind( const b3vTurbulence* turbulence );
+
+/// Sets the gridded atmosphere, or clears it with NULL. Returns false (and clears it) for an invalid grid.
+B3V_API bool b3vTurbulence_SetAtmosphereGrid( b3vTurbulence* turbulence, const b3vAtmosphereGrid* grid );
+
+/// Atmospheric wind at an anchor-space point: the global wind plus the gridded atmosphere.
+B3V_API b3Vec3 b3vTurbulence_SampleAtmosphere( const b3vTurbulence* turbulence, b3Vec3 localPosition );
 
 /// Ignored when the module was created without simulation.
 B3V_API void b3vTurbulence_EnableSimulation( b3vTurbulence* turbulence, bool flag );

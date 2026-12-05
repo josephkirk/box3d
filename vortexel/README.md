@@ -181,6 +181,7 @@ Each module can also be used directly through its own header (`b3vGeometry_Creat
 | `sample_vortexel_sky_vessel.cpp` | The `Sky Vessel` aerodynamic sailing and storm-vortex sandbox |
 | `sample_vortexel_storm_sailer.cpp` | The `Storm Sailer` route through a 15 km storm to the World Tree |
 | `storm_sailer_sim.cpp`, `storm_sailer_sim.h` | The `Storm Sailer` simulation core, with no drawing and no UI, so a headless test can run it |
+| `storm_sailer_air.cpp`, `storm_sailer_air.h` | The `Storm Sailer` local air: real-scale islands and masts, tower wind volumes, and a Vortexel CFD window that moves with the vessel |
 | `CMakeLists.txt` | Adds the sample sources to the upstream `samples` target without editing `samples/` |
 
 ## Memory Footprint
@@ -208,6 +209,17 @@ Where most of the memory goes:
 | Physics | 10,000 particles of 64 B plus per-particle solver buffers |
 
 `b3vSystem_Create` checks every module against `b3vMemoryLimits` (the total must stay strictly below 100 MiB) before it allocates anything. `b3vComputeSystemMemory` reports the budget of a definition in advance, and `b3vGetByteCount` reports the bytes currently allocated by Vortexel.
+
+## Wind Over the Whole World
+
+The turbulence grid simulates the air near the focus only. Everywhere else the wind is the atmosphere plus the emitters, blended at the edge of the grid so that no seam shows. One query (`b3vTurbulence_SampleWind`) therefore covers the whole world.
+
+The atmosphere is the global wind (`b3vTurbulenceDef::globalWind`), plus an optional gridded atmosphere: a wind field over the world, such as a storm or the weather of a region. Set it with `b3vTurbulence_SetAtmosphereGrid`. It is sampled trilinearly and used everywhere the module uses atmospheric wind: the injection target of each face, the inflow at the domain boundary, and the fallback outside the grid. `b3vTurbulence_SampleAtmosphere` returns it at a point. The module keeps a pointer to the data, and the data must not change during a step. Refresh it at the rate the field changes (the `Storm Sailer` sample does so once a second, in under 1 ms).
+
+```c
+b3vAtmosphereGrid field = { velocities, countX, countY, countZ, originOfCellZero, cellSize };
+b3vTurbulence_SetAtmosphereGrid( b3vSystem_GetTurbulence( vortexel ), &field );
+```
 
 ## Wind and Physics Coherence
 
@@ -285,6 +297,14 @@ A sailing vessel crosses a 15 km storm to the World Tree at its centre. The Worl
 
 The vessel is a box3d rigid body at real scale. A kite sail above and a paravane keel below hang from one point at the centre of mass, and a wing at hull level carries the weight. Each foil force is `0.5 * density * area * coefficient(angle) * speed^2` relative to the air at that foil: the sail lift is perpendicular to the apparent wind, and the keel works in the slower, denser air deep in the mixed layer. A trim tab holds flight level. If the wing lacks lift, the vessel sinks until the angle of the air flow makes up the difference, and past the stall it falls into the Cloud Sea. The view draws the storm at 1:25, so the whole storm fits in the camera range.
 
+The wind runs through Vortexel as a prototype of the wind system in `Designs/Tech/WindSimulation.md`, in three layers:
+
+- World control: the storm model gives the base wind everywhere. Sampled on 132 x 132 cells of 256 m once a second, it is the gridded atmosphere of Vortexel: the injection target inside the window, the inflow at its edges and the wind outside it. One Vortexel query covers the whole 34 km storm.
+- Wind volumes: each tornado tower is a Vortexel cylinder emitter with a 10 m/s updraft and a 3 m/s inflow. Its strength follows the speed setting of the tower.
+- Local flow: a Vortexel CFD grid of 480 x 192 x 480 m in 8 m cells moves with the vessel. The islands (550 to 700 m across, with hills), the tower masts and the locks are box3d static shapes at real scale in a world of their own, and Vortexel builds a distance field from them. The air rises up the windward cliffs and sinks behind the hills.
+
+The vessel queries the wind at its sail, hull and keel: the storm wind there plus what the local air adds (the Vortexel wind less the storm field). An updraft raises the angle of attack of the wing. A winch shortens the keel line where rock comes within 5 m of the keel. The autopilot queries the same air: its predictions feel the local change and sink with a downdraft, so it steers round the downdraft behind a cliff. Far from all islands, masts and volumes the grid sleeps, and the queries give the storm wind and the volumes alone. While the grid runs, time goes no faster than x4.
+
 `Watch` plays the whole route with an autopilot that tries 12 headings ahead and takes the best: two key fragments, the outer towers off, a middle island, the inner keys, a lock through ring 1, and the Tree. `Fly` gives the same storm to the helm.
 
 | Control | Action |
@@ -295,6 +315,7 @@ The vessel is a box3d rigid body at real scale. A kite sail above and a paravane
 | `Space` | Cast off, use the inner keys, or go back to the last dock |
 | `V` | Chase view or overview |
 | Panel | Mode, time scale, control level, the tower button at an outer island, and the map |
+| `Local air (Vortexel)` | Turn the local air on or off, and show a top or side slice of the CFD window: vertical wind in colour, the local change as arrows, rock in brown |
 
 ## License
 

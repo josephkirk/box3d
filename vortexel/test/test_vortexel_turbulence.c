@@ -517,6 +517,83 @@ static int UniformWindTest( void )
 	return 0;
 }
 
+// A gridded atmosphere drives the grid to a field that varies in space: a shear u = (0.25 z, 0, 0), which has no
+// divergence. The fallback outside the grid follows the field too.
+static int AtmosphereGridTest( void )
+{
+	enum
+	{
+		count = 9
+	};
+	b3Vec3 field[count * count * count];
+	for ( int32_t z = 0; z < count; ++z )
+	{
+		for ( int32_t y = 0; y < count; ++y )
+		{
+			for ( int32_t x = 0; x < count; ++x )
+			{
+				float pz = -16.0f + 4.0f * (float)z;
+				field[x + count * ( y + count * z )] = Vec( 0.25f * pz, 0.0f, 0.0f );
+			}
+		}
+	}
+	b3vAtmosphereGrid grid = { field, count, count, count, Vec( -16.0f, -16.0f, -16.0f ), 4.0f };
+
+	b3vTurbulenceDef def = SmallDef( 32, 16, 32 );
+	b3vTurbulence* turbulence = b3vTurbulence_Create( &def );
+	VENSURE( turbulence != NULL );
+
+	// Invalid grids are refused and leave no field behind.
+	b3vAtmosphereGrid bad = grid;
+	bad.cellSize = 0.0f;
+	VENSURE( b3vTurbulence_SetAtmosphereGrid( turbulence, &bad ) == false );
+	bad = grid;
+	bad.velocity = NULL;
+	VENSURE( b3vTurbulence_SetAtmosphereGrid( turbulence, &bad ) == false );
+	VENSURE( b3Length( b3vTurbulence_SampleAtmosphere( turbulence, Vec( 0.0f, 0.0f, 8.0f ) ) ) == 0.0f );
+
+	VENSURE( b3vTurbulence_SetAtmosphereGrid( turbulence, &grid ) );
+	b3Vec3 atCenter = b3vTurbulence_SampleAtmosphere( turbulence, Vec( 0.0f, 0.0f, 8.0f ) );
+	VENSURE_SMALL( atCenter.x - 2.0f, 1.0e-6f );
+	b3Vec3 between = b3vTurbulence_SampleAtmosphere( turbulence, Vec( 1.0f, 3.0f, 2.0f ) );
+	VENSURE_SMALL( between.x - 0.5f, 1.0e-5f );
+	// Clamped at the edges of the field.
+	b3Vec3 past = b3vTurbulence_SampleAtmosphere( turbulence, Vec( 0.0f, 0.0f, 100.0f ) );
+	VENSURE_SMALL( past.x - 4.0f, 1.0e-6f );
+
+	Run( turbulence, b3Pos_zero, 240 );
+
+	b3vTurbulenceBufferView view = b3vTurbulence_GetBufferView( turbulence );
+	const int32_t margin = 6;
+	float worst = 0.0f;
+	for ( int32_t z = margin; z < view.cellCountZ - margin; ++z )
+	{
+		for ( int32_t y = margin; y < view.cellCountY - margin; ++y )
+		{
+			for ( int32_t x = margin; x < view.cellCountX - margin; ++x )
+			{
+				float pz = ( (float)( view.originCellZ + z ) + 0.5f ) * view.cellSize;
+				b3Vec3 expected = Vec( 0.25f * pz, 0.0f, 0.0f );
+				worst = b3vMaxFloat( worst, b3Length( b3Sub( view.velocity[CellOf( &view, x, y, z )], expected ) ) );
+			}
+		}
+	}
+	printf( "    atmosphere grid: worst interior error %g\n", worst );
+	VENSURE( worst < 0.25f );
+
+	// Outside the grid the fallback is the attenuated field, here at z = 12 where the field is 3 m/s.
+	b3Vec3 outside = b3vTurbulence_SampleWind( turbulence, Vec( 100.0f, 0.5f, 12.0f ) );
+	VENSURE_SMALL( outside.x - def.fallbackAttenuation * 3.0f, 1.0e-5f );
+
+	// Clearing the field returns to the uniform global wind.
+	VENSURE( b3vTurbulence_SetAtmosphereGrid( turbulence, NULL ) );
+	b3Vec3 cleared = b3vTurbulence_SampleWind( turbulence, Vec( 100.0f, 0.5f, 12.0f ) );
+	VENSURE( b3Length( cleared ) == 0.0f );
+
+	b3vTurbulence_Destroy( turbulence );
+	return 0;
+}
+
 static b3vTurbulenceDef ProjectionDef( int32_t count, const b3vGeometry* geometry )
 {
 	b3vTurbulenceDef def = SmallDef( count, count, count );
@@ -1595,6 +1672,7 @@ int VortexelTurbulenceTest( void )
 	VRUN_SUBTEST( RecenteringTest );
 	VRUN_SUBTEST( FallbackModeTest );
 	VRUN_SUBTEST( OutsideGridSampleTest );
+	VRUN_SUBTEST( AtmosphereGridTest );
 	VRUN_SUBTEST( BufferViewTest );
 	VRUN_SUBTEST( MemoryTest );
 	VRUN_SUBTEST( DeterminismTest );
