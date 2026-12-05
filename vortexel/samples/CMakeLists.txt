@@ -7,4 +7,6 @@
 target_link_libraries(samples PRIVATE box3d_vortexel)
 target_sources(samples PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/sample_vortexel.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/sample_vortexel_sky_vessel.cpp)
+	${CMAKE_CURRENT_SOURCE_DIR}/sample_vortexel_sky_vessel.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/sample_vortexel_storm_sailer.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/storm_sailer_sim.cpp)

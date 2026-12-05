@@ -179,7 +179,9 @@ Each module can also be used directly through its own header (`b3vGeometry_Creat
 |---|---|
 | `sample_vortexel.cpp` | The `Geometry SDF`, `Wind Tunnel`, `Grass Fire and Debris`, and `Vortexel Courtyard` samples |
 | `sample_vortexel_sky_vessel.cpp` | The `Sky Vessel` aerodynamic sailing and storm-vortex sandbox |
-| `CMakeLists.txt` | Adds the sample source to the upstream `samples` target without editing `samples/` |
+| `sample_vortexel_storm_sailer.cpp` | The `Storm Sailer` route through a 15 km storm to the World Tree |
+| `storm_sailer_sim.cpp`, `storm_sailer_sim.h` | The `Storm Sailer` simulation core, with no drawing and no UI, so a headless test can run it |
+| `CMakeLists.txt` | Adds the sample sources to the upstream `samples` target without editing `samples/` |
 
 ## Memory Footprint
 
@@ -276,6 +278,23 @@ A storm-vortex flight sandbox uniting a central swirling updraft pillar (`b3v_wi
 | `E` / `LMB`, `Shift` / `RMB`, `Space` | Deploy wing-sail tension, extend lower shear-keel, or emergency dump |
 | `L`, `T`, `G`, `R` | Toggle sail/keel latch, follow/orbit camera, 3D force gizmos, or reset to outer orbit |
 | `Ballast and Wind` / `Vortexel and Layers` | Shift front/rear weight (`0..500 kg`), tune outward/swirl wind and wing lift, switch `Vortexel CFD` vs `Analytic Reference`, and inspect CFD slices/SDF blocks |
+
+### Storm Sailer
+
+A sailing vessel crosses a 15 km storm to the World Tree at its centre. The World Tree turns clockwise, 8 inner tornado towers turn counter-clockwise and 16 outer towers turn clockwise. A 2D fluid model on a 128 x 128 staggered grid carries the wind from one tower state to the next. Wild towers shed eddies, and so does the shear where two zones turn against each other (Rayleigh rule). The sea shows where the vessel can climb: open air, skill band, closed air and calm.
+
+The vessel is a box3d rigid body at real scale. A kite sail above and a paravane keel below hang from one point at the centre of mass, and a wing at hull level carries the weight. Each foil force is `0.5 * density * area * coefficient(angle) * speed^2` relative to the air at that foil: the sail lift is perpendicular to the apparent wind, and the keel works in the slower, denser air deep in the mixed layer. A trim tab holds flight level. If the wing lacks lift, the vessel sinks until the angle of the air flow makes up the difference, and past the stall it falls into the Cloud Sea. The view draws the storm at 1:25, so the whole storm fits in the camera range.
+
+`Watch` plays the whole route with an autopilot that tries 12 headings ahead and takes the best: two key fragments, the outer towers off, a middle island, the inner keys, a lock through ring 1, and the Tree. `Fly` gives the same storm to the helm.
+
+| Control | Action |
+|---|---|
+| `A` / `D` or arrows | Turn the vessel (at `easy`, turn the course for the autopilot) |
+| `W`, `S` | Sail tight or loose, keel out or in (`medium`) |
+| `Q` / `E`, `Z` / `X` | Sail sheet angle and keel depth (`hard`) |
+| `Space` | Cast off, use the inner keys, or go back to the last dock |
+| `V` | Chase view or overview |
+| Panel | Mode, time scale, control level, the tower button at an outer island, and the map |
 
 ## License
 
