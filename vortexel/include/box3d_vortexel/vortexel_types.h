@@ -432,7 +432,15 @@ typedef struct b3vSystemStats
 	b3vThermalStats thermal;
 	b3vPhysicsStats physics;
 	b3vMemoryBudget memory;
+	/// Sum of the module stepMilliseconds. Each module's value covers all fixed steps of the last
+	/// b3vSystem_Step, and is zero for a module that ran no step in it.
 	float stepMilliseconds;
+	/// Fixed steps run by the last b3vSystem_Step (zero when the frame was shorter than a step).
+	int32_t subStepCount;
+	/// Frame time not yet simulated, below one fixed step.
+	float accumulatedTime;
+	/// Simulation time dropped because a call needed more than maxSubSteps (cumulative).
+	float droppedTime;
 } b3vSystemStats;
 
 #ifdef __cplusplus

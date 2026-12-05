@@ -41,6 +41,14 @@ typedef struct b3vSystemDef
 	bool applyWindToBodies;
 	/// Half extent of the cube around the focus receiving wind. Default 32 m.
 	float windBodyRadius;
+	/// Fixed step for Turbulence, Thermal and Physics. b3vSystem_Step accumulates frame time and runs
+	/// as many steps of this size as fit, so fire spread and wind do not depend on frame rate and every
+	/// module advances the same time. A frame shorter than one step may run none. Keep it at or below
+	/// turbulence.maxTimeStep. Zero disables the loop: one step of the frame time per call. Default 1/60 s.
+	float fixedTimeStep;
+	/// Most fixed steps per b3vSystem_Step call. Backlog beyond it is dropped so a long frame cannot
+	/// cascade into ever longer frames. Default 8.
+	int32_t maxSubSteps;
 	int32_t internalValue;
 } b3vSystemDef;
 
@@ -57,7 +65,9 @@ B3V_API b3vSystem* b3vSystem_CreateForWorld( b3WorldId worldId, b3Pos anchor );
 
 B3V_API void b3vSystem_Destroy( b3vSystem* system );
 
-/// Call once per frame after b3World_Step. focus is usually the camera or player.
+/// Call once per frame after b3World_Step with the frame time. focus is usually the camera or player.
+/// Colliders, Geometry and wind on bodies update once per call; Turbulence, Thermal and Physics run
+/// fixed steps (b3vSystemDef::fixedTimeStep). Thermal events cover every step of the call.
 B3V_API void b3vSystem_Step( b3vSystem* system, b3Pos focus, float timeStep );
 
 B3V_API b3vGeometry* b3vSystem_GetGeometry( b3vSystem* system );

@@ -71,7 +71,7 @@ flowchart TD
 
 `b3vSystem` (`vortexel.h`, `vortexel_system.c`) shares one anchor and one task system with every module, wires the bridge as the triangle provider when a world is given and no other provider is set, and enforces `b3vMemoryLimits`. `b3vSystem_Create` returns `NULL` when a definition is invalid or a limit is exceeded. When a world is given, it also requires `geometry.maxGatherWorkPerFrame >= bridge.shapeScratchCapacity + 64`. When both Geometry and Turbulence are enabled, the wind cell size must be an integer multiple of the voxel size.
 
-`b3vSystem_Step` first gathers colliders around the focus (`colliderGatherRadius`, default 48 m) into Geometry, then steps Geometry, Turbulence, Thermal, and Physics, and finally applies wind to bodies within `windBodyRadius` (default 32 m) when enabled.
+`b3vSystem_Step` first gathers colliders around the focus (`colliderGatherRadius`, default 48 m) into Geometry, then steps Geometry, then runs Turbulence, Thermal, and Physics in fixed steps of `fixedTimeStep` (default 1/60 s, frame time accumulated, at most `maxSubSteps` = 8 per call with the backlog dropped), and finally applies wind to bodies within `windBodyRadius` (default 32 m) when enabled. Thermal events cover every fixed step of the call.
 
 ## Short-Range Geometry
 

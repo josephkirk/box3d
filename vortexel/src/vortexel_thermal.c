@@ -813,7 +813,9 @@ static void CollectEvents( b3vThermal* thermal )
 	}
 }
 
-void b3vThermal_Step( b3vThermal* thermal, float timeStep )
+// appendEvents keeps the events of earlier steps, so a caller running several fixed steps per frame
+// reports every transition of the frame (b3vSystem_Step).
+static void ThermalStep( b3vThermal* thermal, float timeStep, bool appendEvents )
 {
 	if ( IsNonNegative( timeStep ) == false )
 	{
@@ -823,8 +825,11 @@ void b3vThermal_Step( b3vThermal* thermal, float timeStep )
 
 	uint64_t ticks = b3GetTicks();
 	thermal->time += timeStep;
-	thermal->eventCount = 0;
-	thermal->droppedEvents = 0;
+	if ( appendEvents == false )
+	{
+		thermal->eventCount = 0;
+		thermal->droppedEvents = 0;
+	}
 
 	if ( thermal->linksDirty )
 	{
@@ -861,6 +866,22 @@ void b3vThermal_Step( b3vThermal* thermal, float timeStep )
 	memset( thermal->transition, 0, (size_t)thermal->nodeCount * sizeof( uint8_t ) );
 
 	thermal->stepMilliseconds = b3GetMilliseconds( ticks );
+}
+
+void b3vThermal_Step( b3vThermal* thermal, float timeStep )
+{
+	ThermalStep( thermal, timeStep, false );
+}
+
+void b3vThermal_StepAppendEvents( b3vThermal* thermal, float timeStep )
+{
+	ThermalStep( thermal, timeStep, true );
+}
+
+void b3vThermal_ClearEvents( b3vThermal* thermal )
+{
+	thermal->eventCount = 0;
+	thermal->droppedEvents = 0;
 }
 
 // Queries

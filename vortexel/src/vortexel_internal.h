@@ -192,3 +192,9 @@ struct b3vGeometry;
 int32_t b3vGeometry_TestCellOcclusion( const struct b3vGeometry* geometry, int32_t baseX, int32_t baseY, int32_t baseZ,
 									   int32_t k, float solidThreshold, bool* outBlocked );
 uint64_t b3vGeometry_GetStaticRevision( const struct b3vGeometry* geometry );
+
+// Thermal hooks for the fixed-step loop in b3vSystem_Step. The frame clears the event list once, then
+// every fixed step appends to it, so events from all steps of the frame are reported together.
+struct b3vThermal;
+void b3vThermal_StepAppendEvents( struct b3vThermal* thermal, float timeStep );
+void b3vThermal_ClearEvents( struct b3vThermal* thermal );

@@ -2029,6 +2029,178 @@ static int BridgeResumeTest( void )
 	return 0;
 }
 
+#define FIRE_CHAIN_COUNT 40
+
+typedef struct FireRun
+{
+	int32_t ignitedEvents;
+	int32_t ignitedNodes;
+	uint8_t states[FIRE_CHAIN_COUNT];
+	float heat[FIRE_CHAIN_COUNT];
+} FireRun;
+
+// Thermal-only system with a straight chain of nodes 0.9 m apart (each links to its two neighbors) and
+// node 0 ignited. spreadRate 4 ignites a link in 0.5 s, faster than a 1 s frame.
+static b3vSystem* CreateFireChainSystem( float fixedTimeStep, int32_t maxSubSteps )
+{
+	b3vSystemDef def = b3vDefaultSystemDef();
+	def.moduleFlags = (uint32_t)b3v_moduleThermal;
+	def.thermal.nodeCapacity = 64;
+	def.thermal.nodeBucketCount = 64;
+	def.thermal.eventCapacity = 64;
+	def.thermal.heatSourceCapacity = 4;
+	def.thermal.spreadRate = 4.0f;
+	def.fixedTimeStep = fixedTimeStep;
+	def.maxSubSteps = maxSubSteps;
+	b3vSystem* system = b3vSystem_Create( &def );
+	if ( system == NULL )
+	{
+		return NULL;
+	}
+
+	b3vThermalNodeDef nodes[FIRE_CHAIN_COUNT];
+	for ( int32_t i = 0; i < FIRE_CHAIN_COUNT; ++i )
+	{
+		nodes[i] = b3vDefaultThermalNodeDef();
+		nodes[i].position = b3Pos_zero;
+		nodes[i].position.x = 0.9f * (float)i;
+	}
+
+	b3vThermal* thermal = b3vSystem_GetThermal( system );
+	if ( b3vThermal_AddNodes( thermal, nodes, FIRE_CHAIN_COUNT ) != 0 )
+	{
+		b3vSystem_Destroy( system );
+		return NULL;
+	}
+	b3vThermal_IgniteNode( thermal, 0 );
+	return system;
+}
+
+static int RunFireChain( float fixedTimeStep, int32_t maxSubSteps, float frameTime, int32_t frames,
+						 int32_t expectedSubSteps, FireRun* run )
+{
+	memset( run, 0, sizeof( *run ) );
+	b3vSystem* system = CreateFireChainSystem( fixedTimeStep, maxSubSteps );
+	VENSURE( system != NULL );
+	b3vThermal* thermal = b3vSystem_GetThermal( system );
+
+	for ( int32_t frame = 0; frame < frames; ++frame )
+	{
+		b3vSystem_Step( system, b3Pos_zero, frameTime );
+		VENSURE( b3vSystem_GetStats( system ).subStepCount == expectedSubSteps );
+
+		b3vThermalEvents events = b3vThermal_GetEvents( thermal );
+		VENSURE( events.droppedCount == 0 );
+		for ( int32_t i = 0; i < events.count; ++i )
+		{
+			if ( events.events[i].type == (uint8_t)b3v_thermalEventIgnited )
+			{
+				run->ignitedEvents += 1;
+			}
+		}
+	}
+
+	for ( int32_t i = 0; i < FIRE_CHAIN_COUNT; ++i )
+	{
+		b3vThermalNode node = b3vThermal_GetNode( thermal, i );
+		run->states[i] = node.state;
+		run->heat[i] = node.heatAccum;
+		if ( node.state == (uint8_t)b3v_thermalBurning || node.state == (uint8_t)b3v_thermalBurnedOut )
+		{
+			run->ignitedNodes += 1;
+		}
+	}
+
+	b3vSystem_Destroy( system );
+	return 0;
+}
+
+static bool SameFire( const FireRun* a, const FireRun* b )
+{
+	return a->ignitedEvents == b->ignitedEvents && a->ignitedNodes == b->ignitedNodes &&
+		   memcmp( a->states, b->states, sizeof( a->states ) ) == 0 &&
+		   memcmp( a->heat, b->heat, sizeof( a->heat ) ) == 0;
+}
+
+static int FixedStepTest( void )
+{
+	b3vSystemDef def = b3vDefaultSystemDef();
+	VENSURE( def.fixedTimeStep == 1.0f / 60.0f && def.maxSubSteps == 8 );
+
+	// Invalid loop settings are rejected.
+	VENSURE( CreateFireChainSystem( -1.0f / 60.0f, 8 ) == NULL );
+	VENSURE( CreateFireChainSystem( NAN, 8 ) == NULL );
+	VENSURE( CreateFireChainSystem( INFINITY, 8 ) == NULL );
+	VENSURE( CreateFireChainSystem( 1.0f / 60.0f, 0 ) == NULL );
+	VENSURE( b3vGetByteCount() == 0 );
+
+	// 10 s of fire at 60, 10 and 1 frames per second runs the same 600 fixed steps: identical fire, and
+	// every ignition is reported exactly once even when one call runs 60 steps.
+	FireRun fixed60, fixed10, fixed1;
+	VENSURE( RunFireChain( 1.0f / 60.0f, 8, 1.0f / 60.0f, 600, 1, &fixed60 ) == 0 );
+	VENSURE( RunFireChain( 1.0f / 60.0f, 8, 0.1f, 100, 6, &fixed10 ) == 0 );
+	VENSURE( RunFireChain( 1.0f / 60.0f, 60, 1.0f, 10, 60, &fixed1 ) == 0 );
+	printf( "    fixed step: %d of %d nodes ignited after 10 s at 60, 10 and 1 fps\n", fixed60.ignitedNodes,
+			FIRE_CHAIN_COUNT );
+	VENSURE( fixed60.ignitedNodes > 10 && fixed60.ignitedNodes < FIRE_CHAIN_COUNT );
+	VENSURE( fixed60.ignitedEvents == fixed60.ignitedNodes );
+	VENSURE( SameFire( &fixed60, &fixed10 ) );
+	VENSURE( SameFire( &fixed60, &fixed1 ) );
+
+	// Disabling the loop at 60 fps matches the default exactly, but at 1 fps fire advances only one link
+	// per call and falls behind: the frame-rate dependence the loop removes.
+	FireRun direct60, direct1;
+	VENSURE( RunFireChain( 0.0f, 8, 1.0f / 60.0f, 600, 1, &direct60 ) == 0 );
+	VENSURE( RunFireChain( 0.0f, 8, 1.0f, 10, 1, &direct1 ) == 0 );
+	printf( "    one step per call: %d nodes at 60 fps, %d nodes at 1 fps\n", direct60.ignitedNodes,
+			direct1.ignitedNodes );
+	VENSURE( SameFire( &fixed60, &direct60 ) );
+	VENSURE( direct1.ignitedNodes <= 11 && direct1.ignitedNodes < fixed60.ignitedNodes );
+
+	// Accumulator, cap and per-call events.
+	b3vSystem* system = CreateFireChainSystem( 1.0f / 60.0f, 8 );
+	VENSURE( system != NULL );
+	b3vThermal* thermal = b3vSystem_GetThermal( system );
+
+	// A 1 s hitch runs 8 steps and drops the rest. The forced ignition happens in the first of the
+	// 8 steps and is still reported after the last one.
+	b3vSystem_Step( system, b3Pos_zero, 1.0f );
+	b3vSystemStats stats = b3vSystem_GetStats( system );
+	VENSURE( stats.subStepCount == 8 );
+	VENSURE( stats.accumulatedTime == 0.0f );
+	VENSURE_SMALL( stats.droppedTime - ( 1.0f - 8.0f / 60.0f ), 1.0e-5f );
+	b3vThermalEvents events = b3vThermal_GetEvents( thermal );
+	VENSURE( events.count == 1 && events.events[0].nodeIndex == 0 &&
+			 events.events[0].type == (uint8_t)b3v_thermalEventIgnited );
+
+	// Half a step runs nothing, keeps the time, and reports no stale events.
+	b3vSystem_Step( system, b3Pos_zero, 1.0f / 120.0f );
+	stats = b3vSystem_GetStats( system );
+	VENSURE( stats.subStepCount == 0 );
+	VENSURE_SMALL( stats.accumulatedTime - 1.0f / 120.0f, 1.0e-6f );
+	VENSURE( stats.thermal.stepMilliseconds == 0.0f );
+	VENSURE( b3vThermal_GetEvents( thermal ).count == 0 );
+
+	// The second half completes one step.
+	b3vSystem_Step( system, b3Pos_zero, 1.0f / 120.0f );
+	stats = b3vSystem_GetStats( system );
+	VENSURE( stats.subStepCount == 1 );
+	VENSURE_SMALL( stats.accumulatedTime, 1.0e-6f );
+
+	// Zero, negative and non-finite frame times advance nothing.
+	b3vSystem_Step( system, b3Pos_zero, 0.0f );
+	VENSURE( b3vSystem_GetStats( system ).subStepCount == 0 );
+	b3vSystem_Step( system, b3Pos_zero, -1.0f );
+	VENSURE( b3vSystem_GetStats( system ).subStepCount == 0 );
+	b3vSystem_Step( system, b3Pos_zero, INFINITY );
+	stats = b3vSystem_GetStats( system );
+	VENSURE( stats.subStepCount == 0 && isfinite( stats.accumulatedTime ) );
+
+	b3vSystem_Destroy( system );
+	VENSURE( b3vGetByteCount() == 0 );
+	return 0;
+}
+
 int VortexelIntegrationTest( void )
 {
 	VENSURE( b3vGetByteCount() == 0 );
@@ -2053,6 +2225,8 @@ int VortexelIntegrationTest( void )
 	VRUN_SUBTEST( MemoryLimitsTest );
 	VENSURE( b3vGetByteCount() == 0 );
 	VRUN_SUBTEST( BridgeResumeTest );
+	VENSURE( b3vGetByteCount() == 0 );
+	VRUN_SUBTEST( FixedStepTest );
 	VENSURE( b3vGetByteCount() == 0 );
 	return 0;
 }

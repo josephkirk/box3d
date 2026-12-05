@@ -107,7 +107,7 @@ b3vSystem_Destroy( vortexel );
 
 Notes:
 
-- Call `b3vSystem_Step` once per frame after `b3World_Step`, from a thread that does not race the world step.
+- Call `b3vSystem_Step` once per frame after `b3World_Step`, from a thread that does not race the world step. Pass the frame time: wind, fire and debris run in fixed steps (`b3vSystemDef::fixedTimeStep`, default 1/60 s, at most `maxSubSteps` = 8 per call), so they behave the same at any frame rate.
 - The geometry window builds over many frames. With default budgets a sparse full window takes about 132 frames.
 - After any change to static geometry (creating or destroying static shapes or bodies, moving static bodies, or editing mesh, height-field, hull, or compound data in place), call `b3vBridge_NotifyStaticChanged( b3vSystem_GetBridge( vortexel ) )`. This protects a region that is being gathered across frames. To rebuild blocks that were already committed, also call `b3vGeometry_RequestBuild` for the affected bounds.
 - Wind does not push rigid bodies unless `b3vSystemDef::applyWindToBodies` is `true`.

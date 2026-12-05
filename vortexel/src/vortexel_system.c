@@ -20,6 +20,15 @@ struct b3vSystem
 	b3vDynamicCollider* colliders;
 	int32_t colliderCapacity;
 	b3vMemoryBudget memory;
+
+	// Fixed-step loop state (b3vSystemDef::fixedTimeStep).
+	float accumulator;
+	float droppedTime;
+	int32_t lastSubStepCount;
+	// Module time of the last b3vSystem_Step, summed over its fixed steps.
+	float turbulenceMilliseconds;
+	float thermalMilliseconds;
+	float physicsMilliseconds;
 };
 
 static uint32_t ActiveModules( const b3vSystemDef* def )
@@ -78,6 +87,8 @@ b3vSystemDef b3vDefaultSystemDef( void )
 	def.colliderGatherRadius = 48.0f;
 	def.applyWindToBodies = false;
 	def.windBodyRadius = 32.0f;
+	def.fixedTimeStep = 1.0f / 60.0f;
+	def.maxSubSteps = 8;
 	def.internalValue = B3V_SECRET_COOKIE;
 	return def;
 }
@@ -173,6 +184,12 @@ b3vSystem* b3vSystem_Create( const b3vSystemDef* def )
 		 isfinite( def->colliderGatherRadius ) == false || isfinite( def->windBodyRadius ) == false ||
 		 isfinite( def->anchor.x ) == false || isfinite( def->anchor.y ) == false ||
 		 isfinite( def->anchor.z ) == false )
+	{
+		return NULL;
+	}
+
+	if ( !( def->fixedTimeStep >= 0.0f ) || isfinite( def->fixedTimeStep ) == false ||
+		 ( def->fixedTimeStep > 0.0f && def->maxSubSteps < 1 ) )
 	{
 		return NULL;
 	}
@@ -298,6 +315,58 @@ static b3AABB FocusBox( b3Vec3 center, float halfExtent )
 	return box;
 }
 
+// Number of fixed steps to run for a frame of timeStep seconds. The remainder below one step carries
+// over to the next call. Backlog beyond maxSubSteps is dropped.
+static int32_t ConsumeFixedSteps( b3vSystem* system, float timeStep )
+{
+	if ( !( timeStep > 0.0f ) || isfinite( timeStep ) == false )
+	{
+		return 0;
+	}
+
+	float h = system->def.fixedTimeStep;
+	system->accumulator += timeStep;
+
+	// The tolerance lets a caller that passes exactly h every frame get exactly one step per frame
+	// despite rounding in the accumulator.
+	float steps = floorf( ( system->accumulator + 1.0e-4f * h ) / h );
+	if ( steps > (float)system->def.maxSubSteps )
+	{
+		int32_t count = system->def.maxSubSteps;
+		system->droppedTime += system->accumulator - (float)count * h;
+		system->accumulator = 0.0f;
+		return count;
+	}
+
+	system->accumulator = b3vMaxFloat( 0.0f, system->accumulator - steps * h );
+	return (int32_t)steps;
+}
+
+// One step of the time-dependent modules, in dependency order.
+static void StepModules( b3vSystem* system, b3Pos focus, float timeStep )
+{
+	if ( system->turbulence != NULL )
+	{
+		uint64_t ticks = b3GetTicks();
+		b3vTurbulence_Step( system->turbulence, focus, timeStep );
+		system->turbulenceMilliseconds += b3GetMilliseconds( ticks );
+	}
+
+	if ( system->thermal != NULL )
+	{
+		uint64_t ticks = b3GetTicks();
+		b3vThermal_StepAppendEvents( system->thermal, timeStep );
+		system->thermalMilliseconds += b3GetMilliseconds( ticks );
+	}
+
+	if ( system->physics != NULL )
+	{
+		uint64_t ticks = b3GetTicks();
+		b3vPhysics_Step( system->physics, timeStep );
+		system->physicsMilliseconds += b3GetMilliseconds( ticks );
+	}
+}
+
 void b3vSystem_Step( b3vSystem* system, b3Pos focus, float timeStep )
 {
 	if ( system == NULL )
@@ -320,21 +389,32 @@ void b3vSystem_Step( b3vSystem* system, b3Pos focus, float timeStep )
 		b3vGeometry_Step( system->geometry, focus );
 	}
 
-	if ( system->turbulence != NULL )
-	{
-		b3vTurbulence_Step( system->turbulence, focus, timeStep );
-	}
+	system->turbulenceMilliseconds = 0.0f;
+	system->thermalMilliseconds = 0.0f;
+	system->physicsMilliseconds = 0.0f;
 
+	// Events of this call only, gathered over all of its fixed steps.
 	if ( system->thermal != NULL )
 	{
-		b3vThermal_Step( system->thermal, timeStep );
+		b3vThermal_ClearEvents( system->thermal );
 	}
 
-	if ( system->physics != NULL )
+	if ( system->def.fixedTimeStep > 0.0f )
 	{
-		b3vPhysics_Step( system->physics, timeStep );
+		int32_t count = ConsumeFixedSteps( system, timeStep );
+		for ( int32_t i = 0; i < count; ++i )
+		{
+			StepModules( system, focus, system->def.fixedTimeStep );
+		}
+		system->lastSubStepCount = count;
+	}
+	else
+	{
+		StepModules( system, focus, timeStep );
+		system->lastSubStepCount = 1;
 	}
 
+	// Box3D steps once per frame, so wind forces are applied once per frame from the latest field.
 	if ( timeStep > 0.0f && system->def.applyWindToBodies && system->bridge != NULL && system->turbulence != NULL )
 	{
 		(void)b3vBridge_ApplyWind( system->bridge, FocusBox( localFocus, system->def.windBodyRadius ), SystemSampleWind,
@@ -433,19 +513,25 @@ b3vSystemStats b3vSystem_GetStats( const b3vSystem* system )
 	if ( system->turbulence != NULL )
 	{
 		stats.turbulence = b3vTurbulence_GetStats( system->turbulence );
+		stats.turbulence.stepMilliseconds = system->turbulenceMilliseconds;
 		stats.stepMilliseconds += stats.turbulence.stepMilliseconds;
 	}
 	if ( system->thermal != NULL )
 	{
 		stats.thermal = b3vThermal_GetStats( system->thermal );
+		stats.thermal.stepMilliseconds = system->thermalMilliseconds;
 		stats.stepMilliseconds += stats.thermal.stepMilliseconds;
 	}
 	if ( system->physics != NULL )
 	{
 		stats.physics = b3vPhysics_GetStats( system->physics );
+		stats.physics.stepMilliseconds = system->physicsMilliseconds;
 		stats.stepMilliseconds += stats.physics.stepMilliseconds;
 	}
 	stats.memory = system->memory;
+	stats.subStepCount = system->lastSubStepCount;
+	stats.accumulatedTime = system->accumulator;
+	stats.droppedTime = system->droppedTime;
 	return stats;
 }
 

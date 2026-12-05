@@ -3666,24 +3666,38 @@ b3vSystem_Step(system, focus, dt):
            n = b3vBridge_GatherColliders(bridge, F(colliderGatherRadius), scratch, cap)
            b3vGeometry_SetColliders(geometry, scratch, min(n, cap))
     2. if geometry != NULL:   b3vGeometry_Step(geometry, focus)
-    3. if turbulence != NULL: b3vTurbulence_Step(turbulence, focus, dt)
-    4. if thermal != NULL:    b3vThermal_Step(thermal, dt)
-    5. if physics != NULL:    b3vPhysics_Step(physics, dt)
-    6. if applyWindToBodies and bridge != NULL and turbulence != NULL:
+    3. clear thermal events
+       h = fixedTimeStep
+       if h > 0:
+           accumulator += dt                      (dt <= 0 or non-finite adds nothing)
+           n = floor((accumulator + 1e-4 h) / h)
+           if n > maxSubSteps: droppedTime += accumulator - maxSubSteps h; accumulator = 0; n = maxSubSteps
+           else:               accumulator = max(0, accumulator - n h)
+           repeat n times: StepModules(h)
+       else:
+           StepModules(dt)
+    4. if dt > 0 and applyWindToBodies and bridge != NULL and turbulence != NULL:
            b3vBridge_ApplyWind(bridge, F(windBodyRadius), SystemSampleWind, turbulence)
+
+StepModules(h):
+    if turbulence != NULL: b3vTurbulence_Step(turbulence, focus, h)
+    if thermal != NULL:    step thermal by h, appending to the events of this call
+    if physics != NULL:    b3vPhysics_Step(physics, h)
 ```
 
-Order matches the dependency graph, so every module reads data finalized earlier in the same frame. Call after `b3World_Step`; wind applied in step 6 affects the next Box3D step.
+Order matches the dependency graph, so every module reads data finalized earlier in the same step. Call after `b3World_Step` with the frame time; wind applied in step 4 affects the next Box3D step.
+
+Turbulence, Thermal and Physics advance in fixed steps (`fixedTimeStep`, default 1/60 s; `maxSubSteps`, default 8). Without them a long frame changes results: Thermal advances fire at most one link per step, so a 1 s frame spreads fire at most one link per second; and Turbulence clamps its step to `maxTimeStep` while Thermal and Physics took the whole frame, so a hitch desynchronized wind from fire and debris. Collider gathering, Geometry (whose work is budgeted per frame) and wind on bodies (Box3D steps once per frame) still run once per call. A call shorter than one step runs no module step and reports no thermal events; a call running several steps reports the events of all of them. `fixedTimeStep` should not exceed `turbulence.maxTimeStep`, or Turbulence drops the difference every step. `fixedTimeStep = 0` restores one step of the frame time per call. `b3vSystem_Create` returns `NULL` when `fixedTimeStep` is negative or non-finite, or positive with `maxSubSteps < 1`. `b3vSystemStats` reports `subStepCount`, `accumulatedTime` and `droppedTime`, and the module `stepMilliseconds` sum over the steps of the last call.
 
 Every module pointer may be `NULL` when its `b3vModuleFlags` bit is clear (Section 14.1); each call is guarded individually and a skipped module never skips the others. Disabled-module behavior:
 
 | Disabled | Effect on the remaining modules |
 |---|---|
-| Geometry | Step 1 is skipped entirely: `b3vBridge_GatherColliders` is not called and no collider scratch exists, because dynamic colliders live in Geometry's collider table and have no other consumer. The bridge still exists (for step 6 and `b3vSystem_GetBridge`), but its triangle provider is never called. Turbulence runs with `geometry == NULL`: no occlusion solids, no collider solids, `maskT = 1`. Physics runs with `geometry == NULL`: no terrain contacts and no collider contacts; gravity, drag, wind, particle-particle contacts and rest settling still run. |
-| Turbulence | Thermal and Physics receive `turbulence == NULL` and use zero wind; step 6 is skipped. |
+| Geometry | Step 1 is skipped entirely: `b3vBridge_GatherColliders` is not called and no collider scratch exists, because dynamic colliders live in Geometry's collider table and have no other consumer. The bridge still exists (for step 4 and `b3vSystem_GetBridge`), but its triangle provider is never called. Turbulence runs with `geometry == NULL`: no occlusion solids, no collider solids, `maskT = 1`. Physics runs with `geometry == NULL`: no terrain contacts and no collider contacts; gravity, drag, wind, particle-particle contacts and rest settling still run. |
+| Turbulence | Thermal and Physics receive `turbulence == NULL` and use zero wind; step 4 is skipped. |
 | Thermal | Nothing else changes; no events are produced. |
 | Physics | Nothing else changes. |
-| No world (`worldId` null) | `bridge == NULL`; steps 1 and 6 are skipped; Geometry uses `def.geometry.triangleProvider` as given (possibly `NULL`, which builds empty blocks only). |
+| No world (`worldId` null) | `bridge == NULL`; steps 1 and 4 are skipped; Geometry uses `def.geometry.triangleProvider` as given (possibly `NULL`, which builds empty blocks only). |
 
 The accessors (`b3vSystem_Get*`) return the possibly `NULL` module pointers unchanged. `b3vSystem_SampleWind` returns zero wind without Turbulence, `b3vSystem_SampleDistance` returns `+2 * voxelSize` without Geometry (`+1.0` m with the default voxel size), and `b3vSystem_Raycast` returns a miss without Geometry.
 
