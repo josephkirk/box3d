@@ -199,3 +199,7 @@ endif()
 # https://stackoverflow.com/questions/72635402/how-to-set-working-directory-in-cmake-visual-studio-2022
 # launch.vs.json
 # "currentDir": "${workspaceRoot}"
+option(BOX3D_VORTEXEL "Build the Vortexel volumetric VFX module" OFF)
+if(BOX3D_VORTEXEL)
+	add_subdirectory(vortexel)
+endif()
